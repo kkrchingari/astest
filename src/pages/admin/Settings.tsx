@@ -5,6 +5,7 @@ import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter }
 import { Label } from '@/components/ui/label';
 import { ShieldCheck, Percent, Target, Save, Loader2, AlertCircle } from 'lucide-react';
 import api from '@/src/lib/api';
+import ChangePasswordCard from './ChangePasswordCard';
 
 export default function Settings({ user }: { user: any }) {
   const [settings, setSettings] = useState({ commissionRate: 40, passScoreMcq: 70 });
@@ -146,6 +147,8 @@ export default function Settings({ user }: { user: any }) {
            </div>
         )}
       </form>
+
+      <ChangePasswordCard />
     </div>
   );
 }

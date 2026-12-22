@@ -80,6 +80,8 @@ const TestSchema = new mongoose.Schema({
   createdByName: { type: String },
 }, { timestamps: true });
 
+TestSchema.index({ candidateId: 1, createdAt: -1 });
+
 export const Test = mongoose.models.Test || mongoose.model('Test', TestSchema);
 
 const SettingsSchema = new mongoose.Schema({

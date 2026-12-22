@@ -121,15 +121,20 @@ export async function startServer() {
 
       const adminExists = await User.findOne({ role: 'super_admin' } as any);
       if (!adminExists) {
-        const passwordHash = await hashPassword('ChangeMe@123');
-        await User.create({
-          name: 'Super Admin',
-          phone: '9999999999',
-          passwordHash,
-          role: 'super_admin',
-          active: true
-        });
-        console.log('⚠️ Default super_admin created. Change password immediately.');
+        const phone = process.env.SUPER_ADMIN_PHONE?.trim();
+        const password = process.env.SUPER_ADMIN_PASSWORD;
+        if (phone && password) {
+          await User.create({
+            name: 'Super Admin',
+            phone,
+            passwordHash: await hashPassword(password),
+            role: 'super_admin',
+            active: true
+          });
+          console.log('Super admin created from SUPER_ADMIN_PHONE / SUPER_ADMIN_PASSWORD.');
+        } else {
+          console.warn('No super_admin exists. Set SUPER_ADMIN_PHONE and SUPER_ADMIN_PASSWORD to create one.');
+        }
       }
 
       const personaCount = await PersonaVariant.countDocuments();
@@ -159,7 +164,10 @@ export async function startServer() {
 
   // API Routes
   app.post('/api/auth/login', async (req: Request, res: Response) => {
-    const { phone, password } = req.body;
+    const { phone, password } = req.body || {};
+    if (typeof phone !== 'string' || typeof password !== 'string') {
+      return res.status(400).json({ error: 'Phone and password are required' });
+    }
     try {
       const user = await User.findOne({ phone } as any);
       if (!user) return res.status(401).json({ error: 'Invalid credentials' });
@@ -196,6 +204,33 @@ export async function startServer() {
     }
   });
 
+  app.post('/api/auth/change-password', authenticate, async (req: Request, res: Response) => {
+    const { currentPassword, newPassword } = req.body || {};
+    if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+      return res.status(400).json({ error: 'Current and new password are required' });
+    }
+    if (newPassword.length < 10) {
+      return res.status(400).json({ error: 'New password must be at least 10 characters' });
+    }
+    if (newPassword === currentPassword) {
+      return res.status(400).json({ error: 'New password must be different from the current one' });
+    }
+    try {
+      const user = await (User as any).findById(req.user.id);
+      if (!user || !user.active) return res.status(403).json({ error: 'Account inactive or not found' });
+
+      // 400 rather than 401: the client treats 401 as an expired session and logs out
+      const isMatch = await comparePassword(currentPassword, user.passwordHash);
+      if (!isMatch) return res.status(400).json({ error: 'Current password is incorrect' });
+
+      user.passwordHash = await hashPassword(newPassword);
+      await user.save();
+      res.json({ success: true });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  });
+
   // Admin lightweight stats for dashboard header
   app.get('/api/admin/stats', authenticate, requireAdmin, async (_req: Request, res: Response) => {
     try {
@@ -223,32 +258,45 @@ export async function startServer() {
 
       const candidates = await Candidate.find(filter).sort({ createdAt: -1 });
       
-      const enrichedCandidates = await Promise.all(candidates.map(async (c: any) => {
-        // Find latest test for this candidate
-        const latestTest = await Test.findOne({ candidateId: c._id } as any).sort({ createdAt: -1 });
-        
-        let mcqScore = 0;
-        let mockScore = 0;
+      // Load tests and scores in three batched queries instead of several per candidate
+      const tests = await Test.find({ candidateId: { $in: candidates.map((c: any) => c._id) } } as any)
+        .select('candidateId')
+        .sort({ createdAt: -1 })
+        .lean();
+      const latestTestByCandidate = new Map<string, any>();
+      for (const t of tests as any[]) {
+        const key = String(t.candidateId);
+        if (!latestTestByCandidate.has(key)) latestTestByCandidate.set(key, t._id);
+      }
 
-        if (latestTest) {
-          const mcqSession = await McqSession.findOne({ testId: latestTest._id } as any).sort({ createdAt: -1 });
-          const mockSession = await MockSession.findOne({ testId: latestTest._id } as any).sort({ createdAt: -1 });
-
-          if (mcqSession && typeof mcqSession.adjustedScore === 'number') {
-            mcqScore = Number(mcqSession.adjustedScore.toFixed(1));
-          }
-          if (mockSession?.aiScores) {
-            mockScore = calcMockAverage(mockSession.aiScores);
-          }
+      const testIds = [...latestTestByCandidate.values()];
+      const [mcqSessions, mockSessions] = await Promise.all([
+        McqSession.find({ testId: { $in: testIds } } as any).select('testId adjustedScore').sort({ createdAt: -1 }).lean(),
+        MockSession.find({ testId: { $in: testIds } } as any).select('testId aiScores').sort({ createdAt: -1 }).lean(),
+      ]);
+      const latestByTest = (sessions: any[]) => {
+        const map = new Map<string, any>();
+        for (const session of sessions) {
+          const key = String(session.testId);
+          if (!map.has(key)) map.set(key, session);
         }
+        return map;
+      };
+      const mcqByTest = latestByTest(mcqSessions as any[]);
+      const mockByTest = latestByTest(mockSessions as any[]);
+
+      const enrichedCandidates = candidates.map((c: any) => {
+        const testId = String(latestTestByCandidate.get(String(c._id)) || '');
+        const mcqSession = mcqByTest.get(testId);
+        const mockSession = mockByTest.get(testId);
 
         return {
           ...c.toObject(),
           primarySkill: c.primarySkill || c.skills?.[0] || 'vedic',
-          mcqScore,
-          mockScore
+          mcqScore: typeof mcqSession?.adjustedScore === 'number' ? Number(mcqSession.adjustedScore.toFixed(1)) : 0,
+          mockScore: mockSession?.aiScores ? calcMockAverage(mockSession.aiScores) : 0
         };
-      }));
+      });
 
       if (statusQuery === 'completed') {
         enrichedCandidates.sort((a: any, b: any) => b.mcqScore - a.mcqScore);
@@ -1276,7 +1324,7 @@ CRITICAL RULES:
   // Admin Management Routes (Super Admin Only)
   app.get('/api/super/admins', authenticate, requireSuperAdmin, async (req: Request, res: Response) => {
     try {
-      const admins = await User.find({ role: 'ops_admin' } as any).sort({ createdAt: -1 });
+      const admins = await User.find({ role: 'ops_admin' } as any).select({ passwordHash: 0 }).sort({ createdAt: -1 });
       res.json(admins);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
@@ -1303,7 +1351,8 @@ CRITICAL RULES:
         active: true
       });
 
-      res.status(201).json(newAdmin);
+      const { passwordHash: _omit, ...safeAdmin } = (newAdmin as any).toObject();
+      res.status(201).json(safeAdmin);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -1317,7 +1366,7 @@ CRITICAL RULES:
         updateData.passwordHash = await hashPassword(password);
       }
 
-      const updated = await (User as any).findByIdAndUpdate(req.params.id, updateData, { returnDocument: 'after' });
+      const updated = await (User as any).findByIdAndUpdate(req.params.id, updateData, { returnDocument: 'after' }).select({ passwordHash: 0 });
       if (!updated) return res.status(404).json({ error: 'Admin not found' });
 
       res.json(updated);

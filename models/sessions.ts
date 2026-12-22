@@ -35,6 +35,8 @@ const MockSessionSchema = new mongoose.Schema({
   judgeSummary: String,
 }, { timestamps: true });
 
+MockSessionSchema.index({ testId: 1, createdAt: -1 });
+
 export const MockSession = mongoose.models.MockSession || mongoose.model('MockSession', MockSessionSchema);
 
 const McqSessionSchema = new mongoose.Schema({
@@ -55,6 +57,8 @@ const McqSessionSchema = new mongoose.Schema({
     anomalyNotes: String
   },
 }, { timestamps: true });
+
+McqSessionSchema.index({ testId: 1, createdAt: -1 });
 
 export const McqSession = mongoose.models.McqSession || mongoose.model('McqSession', McqSessionSchema);
 

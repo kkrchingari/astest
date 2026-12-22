@@ -19,6 +19,7 @@ import { cn } from '@/lib/utils';
 export default function CandidatesList() {
   const [candidates, setCandidates] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [search, setSearch] = useState('');
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(null);
@@ -26,11 +27,13 @@ export default function CandidatesList() {
 
   const fetchCandidates = async () => {
     setLoading(true);
+    setLoadError('');
     try {
       const { data } = await api.get('/candidates');
       setCandidates(data);
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      setLoadError(err.response?.data?.error || 'Could not load candidates.');
     } finally {
       setLoading(false);
     }
@@ -163,12 +166,21 @@ export default function CandidatesList() {
                   </div>
                 </TableCell>
               </TableRow>
+            ) : loadError ? (
+              <TableRow>
+                <TableCell colSpan={6} className="h-64 text-center">
+                  <div className="flex flex-col items-center gap-3">
+                    <p className="text-rose-600 text-sm font-medium">{loadError}</p>
+                    <Button variant="outline" onClick={fetchCandidates}>Try again</Button>
+                  </div>
+                </TableCell>
+              </TableRow>
             ) : filteredCandidates.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={6} className="h-64 text-center">
                   <div className="max-w-xs mx-auto space-y-2 opacity-40">
                     <Search className="w-10 h-10 mx-auto text-astro-navy/20" />
-                    <p className="italic font-serif text-lg">No matches found for "{search}".</p>
+                    <p className="italic font-serif text-lg">{search ? `No matches found for "${search}".` : 'No candidates yet.'}</p>
                   </div>
                 </TableCell>
               </TableRow>

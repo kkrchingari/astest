@@ -9,14 +9,14 @@ import { useEffect, useState } from 'react';
 import TestComplete from './pages/candidate/TestComplete';
 
 export default function App() {
-  const [user, setUser] = useState<any>(null);
-
-  useEffect(() => {
-    const storedUser = localStorage.getItem('user');
-    if (storedUser) {
-      setUser(JSON.parse(storedUser));
+  // Read the session before the first render, so a refresh stays on the current page
+  const [user, setUser] = useState<any>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('user') || 'null');
+    } catch {
+      return null;
     }
-  }, []);
+  });
 
   const handleLogin = (userData: any, token: string) => {
     localStorage.setItem('token', token);
