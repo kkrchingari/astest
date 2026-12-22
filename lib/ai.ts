@@ -1,84 +1,239 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import { GoogleGenAI } from "@google/genai";
 
-export async function callAI(messages: any[], opts: any = {}) {
-  // First try OpenRouter
-  try {
-    const apiKey = process.env.OPENROUTER_API_KEY;
-    if (!apiKey) {
-      throw new Error('OPENROUTER_API_KEY missing');
-    }
+export interface AIMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
 
-    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
+export interface AICallOptions {
+  json?: boolean;
+  temperature?: number;
+  thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
+}
+
+const OPENROUTER_FALLBACK_MODELS = [
+  ...(process.env.OPENROUTER_MODEL ? [process.env.OPENROUTER_MODEL] : []),
+  'openai/gpt-4o-mini',
+  'meta-llama/llama-3.3-70b-instruct',
+  'openai/gpt-oss-120b',
+  'nvidia/nemotron-3.5-super-vl:free',
+];
+
+function getGeminiClient() {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
       headers: {
-        "Authorization": `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://astrolive.ai",
-        "X-Title": "Astrolive Vetting"
+        'User-Agent': 'aistudio-build',
       },
-      body: JSON.stringify({
-        model: "openai/gpt-oss-120b:free", 
-        messages: messages.map(m => ({
-          role: m.role,
-          content: m.content
-        })),
-        temperature: opts.temperature ?? 0.1,
-        response_format: opts.json ? { type: "json_object" } : undefined
-      })
-    });
+    },
+  });
+}
 
-    if (response.ok) {
-      const responseText = await response.text();
-      if (responseText) {
-        let data = JSON.parse(responseText);
-        let text = data.choices?.[0]?.message?.content || '';
-        if (opts.json) {
-          text = text.replace(/```json/g, '').replace(/```/g, '').trim();
-        }
-        return text;
-      }
-    }
-    
-    console.warn('OpenRouter failed, falling back to Gemini...');
-  } catch (error: any) {
-    console.error('OpenRouter Error, trying Gemini fallback:', error.message);
+function cleanJsonFences(text: string): string {
+  return text.replace(/```json/gi, '').replace(/```/g, '').trim();
+}
+
+export function extractJson<T = any>(raw: string): T {
+  const cleaned = cleanJsonFences(raw || '');
+  if (!cleaned) {
+    throw new Error('Empty JSON response from AI');
   }
 
-  // Fallback to Gemini
   try {
-    const geminiKey = process.env.GEMINI_API_KEY;
-    if (!geminiKey) {
-      throw new Error('GEMINI_API_KEY environment variable is required for fallback');
+    return JSON.parse(cleaned) as T;
+  } catch {
+    // Try extracting the first JSON object or array substring
+    const firstObj = cleaned.indexOf('{');
+    const lastObj = cleaned.lastIndexOf('}');
+    const firstArr = cleaned.indexOf('[');
+    const lastArr = cleaned.lastIndexOf(']');
+
+    let candidate = '';
+    if (firstArr !== -1 && (firstObj === -1 || firstArr < firstObj) && lastArr > firstArr) {
+      candidate = cleaned.slice(firstArr, lastArr + 1);
+    } else if (firstObj !== -1 && lastObj > firstObj) {
+      candidate = cleaned.slice(firstObj, lastObj + 1);
+    } else {
+      candidate = cleaned;
     }
 
-    const genAI = new GoogleGenerativeAI(geminiKey);
-    
-    const systemMessage = messages.find(m => m.role === 'system');
-    const userMessages = messages.filter(m => m.role !== 'system');
-
-    const model = genAI.getGenerativeModel({ 
-      model: "gemini-1.5-flash",
-      systemInstruction: systemMessage?.content
+    // Replace unescaped literal control chars that break JSON.parse
+    const sanitized = candidate.replace(/[\u0000-\u001F\u007F]/g, (ch) => {
+      if (ch === '\n' || ch === '\r' || ch === '\t') return ' ';
+      return '';
     });
 
-    const chat = model.startChat({
-      history: userMessages.slice(0, -1).map(m => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }]
-      })),
-    });
+    return JSON.parse(sanitized) as T;
+  }
+}
 
-    const lastMessage = userMessages[userMessages.length - 1].content;
-    const result = await chat.sendMessage(lastMessage);
-    const responseText = result.response.text();
+function buildGeminiInput(nonSystemMessages: AIMessage[]): string {
+  if (nonSystemMessages.length === 0) {
+    return 'Proceed according to the instructions and return the requested response.';
+  }
 
-    let text = responseText;
-    if (opts.json) {
-      text = text.replace(/```json/g, '').replace(/```/g, '').trim();
+  if (nonSystemMessages.length === 1) {
+    return nonSystemMessages[0].content;
+  }
+
+  // Format multi-turn conversation as an explicit transcript so assistant-first
+  // conversations (like persona greetings) always work reliably.
+  const formatted = nonSystemMessages
+    .map((m) => {
+      const label = m.role === 'assistant' ? 'CLIENT_PERSONA' : 'ASTROLOGER';
+      return `${label}: ${m.content}`;
+    })
+    .join('\n');
+
+  return `${formatted}\n\nRespond naturally as the next CLIENT_PERSONA message only (do not include the prefix).`;
+}
+
+const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'];
+
+async function callGemini(messages: AIMessage[], opts: AICallOptions): Promise<string> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    throw new Error('GEMINI_API_KEY is not configured');
+  }
+
+  const systemParts = messages.filter((m) => m.role === 'system').map((m) => m.content);
+  const nonSystemMessages = messages.filter((m) => m.role !== 'system');
+  const systemInstruction = systemParts.length > 0 ? systemParts.join('\n\n') : undefined;
+  const input = buildGeminiInput(nonSystemMessages);
+
+  let lastError: any = null;
+  for (const model of GEMINI_MODELS) {
+    try {
+      const request: any = {
+        model,
+        input,
+        store: false,
+      };
+
+      if (systemInstruction) {
+        request.system_instruction = systemInstruction;
+      }
+
+      if (opts.thinkingLevel) {
+        request.generation_config = { thinking_level: opts.thinkingLevel };
+      }
+
+      if (opts.json) {
+        request.response_format = {
+          type: 'text',
+          mime_type: 'application/json',
+        };
+      }
+
+      const interaction = (await Promise.race([
+        ai.interactions.create(request),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(`Gemini (${model}) timed out after 30s`)), 30000)
+        ),
+      ])) as any;
+
+      const rawText = interaction?.output_text?.trim() || '';
+      if (!rawText) {
+        throw new Error(`Gemini (${model}) returned an empty response`);
+      }
+
+      return opts.json ? cleanJsonFences(rawText) : rawText;
+    } catch (err: any) {
+      lastError = err;
+      console.warn(`Gemini model ${model} failed, trying next:`, err?.message || err);
     }
-    return text;
-  } catch (error: any) {
-    console.error('Gemini Fallback Error:', error);
-    throw new Error('Both OpenRouter and Gemini failed. Please check your API keys.');
+  }
+
+  throw lastError || new Error('All Gemini models failed');
+}
+
+async function callOpenRouter(messages: AIMessage[], opts: AICallOptions): Promise<string> {
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  if (!apiKey) {
+    throw new Error('OPENROUTER_API_KEY is not configured');
+  }
+
+  let lastError: any = null;
+  const models = Array.from(new Set(OPENROUTER_FALLBACK_MODELS));
+
+  // Ensure OpenRouter always has at least one non-system message if supported models require it
+  const formattedMessages =
+    messages.every((m) => m.role === 'system')
+      ? [...messages, { role: 'user' as const, content: 'Proceed according to the instructions.' }]
+      : messages;
+
+  for (const model of models) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25000);
+    try {
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': process.env.APP_URL || 'https://astrolive.app',
+          'X-Title': 'Astrolive Vetting',
+        },
+        body: JSON.stringify({
+          model,
+          messages: formattedMessages.map((m) => ({
+            role: m.role,
+            content: m.content,
+          })),
+          temperature: opts.temperature ?? 0.2,
+          ...(opts.json ? { response_format: { type: 'json_object' } } : {}),
+        }),
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeout);
+
+      const responseText = await response.text().catch(() => '');
+      if (!response.ok) {
+        lastError = new Error(`OpenRouter (${model}) HTTP ${response.status}`);
+        console.warn(`OpenRouter model ${model} failed (${response.status}), trying next...`);
+        continue;
+      }
+
+      if (!responseText) {
+        lastError = new Error(`OpenRouter (${model}) returned empty body`);
+        continue;
+      }
+
+      const data = JSON.parse(responseText);
+      const text = data.choices?.[0]?.message?.content?.trim() || '';
+      if (!text) {
+        lastError = new Error(`OpenRouter (${model}) returned empty content`);
+        continue;
+      }
+
+      return opts.json ? cleanJsonFences(text) : text;
+    } catch (err: any) {
+      clearTimeout(timeout);
+      lastError = err;
+      console.warn(`OpenRouter fallback error (${model}):`, err?.message || err);
+    }
+  }
+
+  throw lastError || new Error('All OpenRouter fallback models failed');
+}
+
+export async function callAI(messages: AIMessage[], opts: AICallOptions = {}): Promise<string> {
+  // 1. Primary: Gemini (gemini-helium via Interactions API)
+  try {
+    return await callGemini(messages, opts);
+  } catch (geminiErr: any) {
+    console.warn('Gemini primary call failed, falling back to OpenRouter:', geminiErr?.message || geminiErr);
+  }
+
+  // 2. Fallback: OpenRouter multi-model chain
+  try {
+    return await callOpenRouter(messages, opts);
+  } catch (openRouterErr: any) {
+    console.error('OpenRouter fallback also failed:', openRouterErr?.message || openRouterErr);
+    throw new Error('AI service is temporarily unavailable. Please retry in a moment.');
   }
 }

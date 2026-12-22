@@ -9,6 +9,8 @@ import { cn } from '@/lib/utils';
 export default function ResultPage({ user, onLogout }: { user: any, onLogout: () => void }) {
   const [candidate, setCandidate] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [accepting, setAccepting] = useState(false);
+  const [actionError, setActionError] = useState('');
 
   useEffect(() => {
     const fetchResult = async () => {
@@ -23,6 +25,24 @@ export default function ResultPage({ user, onLogout }: { user: any, onLogout: ()
     };
     fetchResult();
   }, []);
+
+  const handleAcceptOffer = async () => {
+    if (accepting || candidate?.offerAccepted) return;
+    setAccepting(true);
+    setActionError('');
+    try {
+      const { data } = await api.post('/candidates/me/accept-offer');
+      setCandidate((prev: any) => ({
+        ...prev,
+        offerAccepted: true,
+        offerAcceptedAt: data?.candidate?.offerAcceptedAt || data?.offerAcceptedAt || new Date().toISOString()
+      }));
+    } catch (err: any) {
+      setActionError(err?.response?.data?.error || 'Could not confirm offer acceptance. Please try again.');
+    } finally {
+      setAccepting(false);
+    }
+  };
 
   if (loading) return <div className="min-h-screen bg-astro-navy flex items-center justify-center text-astro-gold italic font-serif">Unveiling your path...</div>;
 
@@ -42,6 +62,7 @@ export default function ResultPage({ user, onLogout }: { user: any, onLogout: ()
   }
 
   const card = candidate.earningCard;
+  const commissionRate = typeof candidate.commissionRate === 'number' ? candidate.commissionRate : 40;
 
   return (
     <div className="min-h-screen bg-astro-cream flex flex-col">
@@ -71,17 +92,17 @@ export default function ResultPage({ user, onLogout }: { user: any, onLogout: ()
                 <div className="relative z-10 space-y-8">
                    <div className="space-y-2">
                       <p className="text-astro-gold/60 text-[10px] font-bold uppercase tracking-[0.3em]">Accredited Rank</p>
-                      <h3 className="text-6xl font-serif font-bold italic text-astro-gold capitalize">{candidate.finalTier}</h3>
+                      <h3 className="text-6xl font-serif font-bold italic text-astro-gold capitalize">{candidate.finalTier || card?.tier || 'Pending'}</h3>
                    </div>
                    
                    <div className="pt-8 border-t border-white/10 space-y-4">
                       <div className="flex justify-between items-end">
                          <p className="text-white/40 text-xs font-serif italic">Operational Visibility</p>
-                         <Badge className="bg-emerald-500 text-white border-none">ACTIVE</Badge>
+                         <Badge className="bg-emerald-500 text-white border-none">{candidate.offerAccepted ? 'LIVE' : 'ACTIVE'}</Badge>
                       </div>
                       <div className="flex justify-between items-end">
                          <p className="text-white/40 text-xs font-serif italic">Platform Commission</p>
-                         <p className="text-white font-bold font-mono">40%</p>
+                         <p className="text-white font-bold font-mono">{commissionRate}%</p>
                       </div>
                    </div>
                 </div>
@@ -98,9 +119,24 @@ export default function ResultPage({ user, onLogout }: { user: any, onLogout: ()
                 </div>
 
                 <div className="space-y-4 pt-4">
-                   <Button className="h-14 px-8 bg-astro-navy text-astro-gold hover:bg-astro-navy/90 rounded-2xl font-bold uppercase tracking-widest shadow-xl flex items-center gap-3 group">
-                      Accept Offer & Go Live <ChevronRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
-                   </Button>
+                   {actionError && (
+                     <p className="text-xs font-semibold text-rose-600 bg-rose-50 border border-rose-200 rounded-xl px-4 py-2">
+                       {actionError}
+                     </p>
+                   )}
+                   {candidate.offerAccepted ? (
+                     <div className="inline-flex items-center gap-3 px-6 h-14 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-2xl font-bold uppercase tracking-widest text-xs">
+                       Offer Accepted — Onboarding Confirmed
+                     </div>
+                   ) : (
+                     <Button
+                       onClick={handleAcceptOffer}
+                       disabled={accepting}
+                       className="h-14 px-8 bg-astro-navy text-astro-gold hover:bg-astro-navy/90 rounded-2xl font-bold uppercase tracking-widest shadow-xl flex items-center gap-3 group disabled:opacity-60"
+                     >
+                       {accepting ? 'Confirming...' : 'Accept Offer & Go Live'} <ChevronRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
+                     </Button>
+                   )}
                    <p className="text-[10px] text-astro-navy/40 font-bold uppercase tracking-widest ml-1">
                       Platform terms & conditions apply upon activation.
                    </p>

@@ -15,24 +15,39 @@ export default function CandidateHome({ user, onLogout }: CandidateHomeProps) {
   const [activeTest, setActiveTest] = useState<any>(null);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    if (user && user.candidateStatus === 'published') {
-      navigate('/result');
-    } else if (user && user.candidateStatus === 'completed') {
-      navigate('/test-complete');
-    }
+  const [error, setError] = useState('');
 
-    const fetchActiveTest = async () => {
+  useEffect(() => {
+    const loadCandidatePortal = async () => {
       try {
-        const { data } = await api.get('/tests/active');
-        setActiveTest(data);
+        const [meRes, testRes] = await Promise.all([
+          api.get('/candidates/me').catch(() => ({ data: null })),
+          api.get('/tests/active').catch(() => ({ data: null }))
+        ]);
+
+        const liveStatus = meRes.data?.status || user?.candidateStatus;
+        if (liveStatus === 'published') {
+          navigate('/result');
+          return;
+        }
+        if (liveStatus === 'completed') {
+          navigate('/test-complete');
+          return;
+        }
+
+        if (testRes.data) {
+          setActiveTest(testRes.data);
+        } else {
+          setError('No active audition has been assigned to your account yet.');
+        }
       } catch (err) {
         console.error(err);
+        setError('Unable to load your audition status. Please refresh and try again.');
       } finally {
         setLoading(false);
       }
     };
-    fetchActiveTest();
+    loadCandidatePortal();
   }, [user, navigate]);
 
   const showMock = activeTest?.testType === 'mock_consult' || activeTest?.testType === 'both';
@@ -106,12 +121,19 @@ export default function CandidateHome({ user, onLogout }: CandidateHomeProps) {
               </ul>
             </div>
 
+            {error && (
+              <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl text-sm text-rose-700 font-medium text-center">
+                {error}
+              </div>
+            )}
+
             <Button 
               size="lg" 
-              className="w-full h-16 text-sm font-bold uppercase tracking-[0.3em] bg-astro-navy text-astro-gold hover:bg-astro-navy/90 rounded-xl shadow-xl shadow-astro-navy/10 active:scale-95 transition-all"
+              disabled={loading || !activeTest}
+              className="w-full h-16 text-sm font-bold uppercase tracking-[0.3em] bg-astro-navy text-astro-gold hover:bg-astro-navy/90 rounded-xl shadow-xl shadow-astro-navy/10 active:scale-95 transition-all disabled:opacity-50"
               onClick={() => navigate('/test')}
             >
-              <PlayCircle className="w-5 h-5 mr-3" /> Initiate Audition
+              <PlayCircle className="w-5 h-5 mr-3" /> {loading ? 'Checking Audition...' : 'Initiate Audition'}
             </Button>
           </CardContent>
         </Card>

@@ -22,14 +22,16 @@ interface EarningCardModalProps {
 
 export default function EarningCardModal({ isOpen, onClose, candidate, onSuccess }: EarningCardModalProps) {
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
 
   const generateCard = async () => {
     setLoading(true);
+    setError('');
     try {
       await api.post('/earning-card/generate', { candidateId: candidate._id });
       if (onSuccess) onSuccess();
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setError(err?.response?.data?.error || 'Failed to generate earning card. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -58,6 +60,11 @@ export default function EarningCardModal({ isOpen, onClose, candidate, onSuccess
                   Compute a fair market proposal based on {candidate?.name || 'the candidate'}'s audition performance.
                 </p>
               </div>
+              {error && (
+                <p className="text-xs font-semibold text-rose-600 bg-rose-50 border border-rose-200 rounded-xl px-4 py-2">
+                  {error}
+                </p>
+              )}
               <Button 
                 onClick={generateCard}
                 className="w-full h-14 bg-astro-navy text-astro-gold hover:bg-astro-navy/90 rounded-2xl font-bold uppercase tracking-widest shadow-xl"
@@ -67,6 +74,11 @@ export default function EarningCardModal({ isOpen, onClose, candidate, onSuccess
            </div>
         ) : (
           <div className="p-8 space-y-8">
+            {error && (
+              <p className="text-xs font-semibold text-rose-600 bg-rose-50 border border-rose-200 rounded-xl px-4 py-2">
+                {error}
+              </p>
+            )}
             <DialogHeader>
               <div className="flex items-center justify-between">
                 <div>

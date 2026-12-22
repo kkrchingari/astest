@@ -41,6 +41,8 @@ export default function ManageAdmins() {
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingAdmin, setEditingAdmin] = useState<any>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   
   const [formData, setFormData] = useState({
     name: '',
@@ -89,40 +91,46 @@ export default function ManageAdmins() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setFeedback(null);
     try {
       if (editingAdmin) {
         await api.put(`/super/admins/${editingAdmin._id}`, {
           ...formData,
           active: editingAdmin.active
         });
+        setFeedback({ type: 'success', text: 'Administrator updated.' });
       } else {
         await api.post('/super/admins', formData);
+        setFeedback({ type: 'success', text: 'Administrator created.' });
       }
       setIsModalOpen(false);
       fetchAdmins();
     } catch (err: any) {
-      alert(err.response?.data?.error || 'Failed to save admin');
+      setFeedback({ type: 'error', text: err.response?.data?.error || 'Failed to save admin.' });
     }
   };
 
   const toggleStatus = async (admin: any) => {
+    setFeedback(null);
     try {
       await api.put(`/super/admins/${admin._id}`, {
         active: !admin.active
       });
       fetchAdmins();
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err.response?.data?.error || 'Failed to update admin status.' });
     }
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm('Are you sure you want to delete this admin? This action cannot be undone.')) return;
+    setFeedback(null);
     try {
       await api.delete(`/super/admins/${id}`);
+      setConfirmDeleteId(null);
+      setFeedback({ type: 'success', text: 'Administrator removed.' });
       fetchAdmins();
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err.response?.data?.error || 'Failed to delete admin.' });
     }
   };
 
@@ -137,6 +145,16 @@ export default function ManageAdmins() {
 
   return (
     <div className="space-y-6">
+      {feedback && (
+        <div className={cn(
+          "px-5 py-3 rounded-2xl border text-sm font-semibold",
+          feedback.type === 'success'
+            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+            : "bg-rose-50 text-rose-700 border-rose-200"
+        )}>
+          {feedback.text}
+        </div>
+      )}
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-2xl font-serif font-black text-astro-navy tracking-tight">Access Management</h2>
@@ -230,14 +248,35 @@ export default function ManageAdmins() {
                       >
                         Edit
                       </Button>
-                      <Button 
-                        variant="ghost" 
-                        size="icon"
-                        onClick={() => handleDelete(admin._id)}
-                        className="h-8 w-8 text-rose-400 hover:text-rose-600 hover:bg-rose-50"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </Button>
+                      {confirmDeleteId === admin._id ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            className="h-8 text-[10px] font-bold uppercase"
+                            onClick={() => handleDelete(admin._id)}
+                          >
+                            Confirm
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-8 text-[10px]"
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      ) : (
+                        <Button 
+                          variant="ghost" 
+                          size="icon"
+                          onClick={() => setConfirmDeleteId(admin._id)}
+                          className="h-8 w-8 text-rose-400 hover:text-rose-600 hover:bg-rose-50"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </Button>
+                      )}
                     </div>
                   </TableCell>
                 </TableRow>

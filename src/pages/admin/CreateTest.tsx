@@ -29,6 +29,8 @@ export default function CreateTest() {
   });
   const [candidateSearch, setCandidateSearch] = useState('');
   const [recentTests, setRecentTests] = useState<any[]>([]);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [creating, setCreating] = useState(false);
 
   const fetchRecentTests = async () => {
     try {
@@ -55,20 +57,31 @@ export default function CreateTest() {
   }, []);
 
   const handleCreateTest = async () => {
-    if (!selectedCandidate) return alert('Please select a candidate');
-    
+    setFeedback(null);
+    if (!selectedCandidate) {
+      setFeedback({ type: 'error', text: 'Please select a practitioner first.' });
+      return;
+    }
+
+    const activePersonas = personaConfigs.filter(p => p.personaType && p.personaType.trim() !== '');
+    if ((testType === 'mock_consult' || testType === 'both') && activePersonas.length === 0) {
+      setFeedback({ type: 'error', text: 'Please select at least one client archetype for mock consultation.' });
+      return;
+    }
+
+    setCreating(true);
     try {
       const filteredConfig: any = {};
       
       if (testType === 'mock_consult' || testType === 'both') {
-        filteredConfig.personas = personaConfigs;
+        filteredConfig.personas = activePersonas;
       }
       
       if (testType === 'mcq' || testType === 'both') {
         filteredConfig.mcqConfig = mcqConfig;
       }
 
-      const { data } = await api.post('/tests', {
+      await api.post('/tests', {
         candidateId: selectedCandidate,
         testType,
         order: testType === 'both' ? testOrder : undefined,
@@ -78,19 +91,24 @@ export default function CreateTest() {
       setSelectedCandidate('');
       setCandidateSearch('');
       const testUrl = `${window.location.origin}/login`;
-      alert(`Test created successfully!\n\nPractitioner can login at: ${testUrl}\n(Remind them to use their Phone Number and Password set during invitation)`);
+      setFeedback({
+        type: 'success',
+        text: `Test created! Practitioner can sign in at ${testUrl} using their phone number and password.`
+      });
     } catch (err: any) {
-      alert(err.response?.data?.error || 'Failed to create test');
+      setFeedback({ type: 'error', text: err.response?.data?.error || 'Failed to create test.' });
+    } finally {
+      setCreating(false);
     }
   };
 
   const handleToggleActive = async (id: string) => {
+    setFeedback(null);
     try {
       await api.put(`/tests/${id}/toggle-active`);
       fetchRecentTests();
-    } catch (err) {
-      console.error(err);
-      alert('Failed to toggle test status');
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err.response?.data?.error || 'Failed to toggle test status.' });
     }
   };
 
@@ -103,6 +121,16 @@ export default function CreateTest() {
 
   return (
     <div className="max-w-4xl mx-auto space-y-12 mb-20 px-4 md:px-0">
+      {feedback && (
+        <div className={cn(
+          "px-6 py-4 rounded-2xl border text-sm font-semibold",
+          feedback.type === 'success'
+            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+            : "bg-rose-50 text-rose-700 border-rose-200"
+        )}>
+          {feedback.text}
+        </div>
+      )}
       <Card className="border border-astro-gold/20 shadow-xl rounded-[2.5rem] bg-white overflow-hidden transition-all">
         <CardHeader className="bg-astro-cream border-b border-astro-gold/10 py-6 px-10">
           <div className="flex items-center gap-4">
@@ -393,13 +421,14 @@ export default function CreateTest() {
         </Card>
       )}
 
-      <div className="flex justify-center py-12">
+      <div className="flex flex-col items-center gap-4 py-12">
         <Button 
           size="lg" 
           onClick={handleCreateTest}
-          className="bg-astro-navy text-astro-gold hover:bg-black hover:text-astro-gold h-20 px-24 rounded-[2rem] text-sm font-black uppercase tracking-[0.4em] shadow-2xl shadow-astro-navy/40 transition-all hover:scale-[1.02] active:scale-[0.98] border border-astro-gold"
+          disabled={creating}
+          className="bg-astro-navy text-astro-gold hover:bg-black hover:text-astro-gold h-20 px-24 rounded-[2rem] text-sm font-black uppercase tracking-[0.4em] shadow-2xl shadow-astro-navy/40 transition-all hover:scale-[1.02] active:scale-[0.98] border border-astro-gold disabled:opacity-60"
         >
-          GENERATE AUDITION PROTOCOL <ArrowRight className="ml-4 w-6 h-6 transition-transform group-hover:translate-x-2" />
+          {creating ? 'GENERATING PROTOCOL...' : 'GENERATE AUDITION PROTOCOL'} <ArrowRight className="ml-4 w-6 h-6 transition-transform group-hover:translate-x-2" />
         </Button>
       </div>
 
@@ -414,7 +443,7 @@ export default function CreateTest() {
                   <div key={t._id} className="p-6 flex items-center justify-between hover:bg-astro-cream/10 transition-colors">
                      <div className="flex items-center gap-4">
                         <div className="w-10 h-10 rounded-xl bg-astro-navy text-astro-gold flex items-center justify-center font-serif italic font-bold">
-                           {recentTests.find((tOther: any) => tOther.candidateId === t.candidateId)?.candidateName?.[0] || 'P'}
+                           {t.candidateName?.[0] || 'P'}
                         </div>
                         <div>
                            <p className="font-serif text-lg font-bold text-astro-navy italic">
@@ -460,7 +489,7 @@ export default function CreateTest() {
                               onClick={() => {
                                 const url = `${window.location.origin}/login`;
                                 navigator.clipboard.writeText(url);
-                                alert('Test Portal Link copied to clipboard!');
+                                setFeedback({ type: 'success', text: 'Test portal link copied to clipboard.' });
                               }}
                            >
                               Copy Link

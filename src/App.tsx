@@ -30,6 +30,14 @@ export default function App() {
     setUser(null);
   };
 
+  useEffect(() => {
+    const onAuthExpired = () => {
+      handleLogout();
+    };
+    window.addEventListener('auth:expired', onAuthExpired);
+    return () => window.removeEventListener('auth:expired', onAuthExpired);
+  }, []);
+
   return (
     <Router>
       <Routes>

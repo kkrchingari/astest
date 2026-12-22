@@ -44,6 +44,7 @@ export default function CandidateDetailDrawer({ isOpen, onClose, candidateId, on
   const [isPublishing, setIsPublishing] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [isResetting, setIsResetting] = useState(false);
+  const [actionMsg, setActionMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const fetchData = async () => {
     if (!candidateId) return;
@@ -52,40 +53,45 @@ export default function CandidateDetailDrawer({ isOpen, onClose, candidateId, on
       const { data } = await api.get(`/candidates/${candidateId}/report`);
       setCandidate(data.candidate);
       setReport(data);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setActionMsg({ type: 'error', text: err?.response?.data?.error || 'Failed to load candidate report.' });
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    if (isOpen && candidateId) fetchData();
+    if (isOpen && candidateId) {
+      setActionMsg(null);
+      fetchData();
+    }
   }, [isOpen, candidateId]);
 
   const handlePublish = async () => {
      setIsPublishing(true);
+     setActionMsg(null);
      try {
         await api.post(`/candidates/${candidateId}/publish`);
+        setActionMsg({ type: 'success', text: 'Result published to candidate portal.' });
         if (onUpdate) onUpdate();
         fetchData();
-     } catch (err) {
-        console.error(err);
+     } catch (err: any) {
+        setActionMsg({ type: 'error', text: err?.response?.data?.error || 'Failed to publish result.' });
      } finally {
         setIsPublishing(false);
      }
   };
 
-   const handleResetPassword = async () => {
+  const handleResetPassword = async () => {
     if (!newPassword) return;
     setIsResetting(true);
+    setActionMsg(null);
     try {
       await api.post(`/candidates/${candidateId}/reset-password`, { password: newPassword });
       setNewPassword('');
-      alert('Password update successful.');
-    } catch (err) {
-      console.error(err);
-      alert('Failed to reset password.');
+      setActionMsg({ type: 'success', text: 'Password updated successfully.' });
+    } catch (err: any) {
+      setActionMsg({ type: 'error', text: err?.response?.data?.error || 'Failed to reset password.' });
     } finally {
       setIsResetting(false);
     }
@@ -103,7 +109,7 @@ export default function CandidateDetailDrawer({ isOpen, onClose, candidateId, on
            <div className="relative z-10 space-y-4">
               <div className="flex items-center gap-4">
                  <div className="w-20 h-20 rounded-3xl bg-astro-gold/10 border border-astro-gold/30 flex items-center justify-center font-serif text-3xl text-astro-gold font-bold italic shadow-2xl">
-                    {candidate.name[0]}
+                    {candidate.name?.[0] || 'C'}
                  </div>
                  <div>
                     <h2 className="text-3xl font-serif font-bold italic">{candidate.name}</h2>
@@ -147,19 +153,29 @@ export default function CandidateDetailDrawer({ isOpen, onClose, candidateId, on
               </div>
 
               <div className="flex-1 overflow-y-auto px-8 pb-8 pr-4">
+                {actionMsg && (
+                  <div className={cn(
+                    "mb-4 px-4 py-3 rounded-xl text-xs font-semibold border",
+                    actionMsg.type === 'success'
+                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                      : "bg-rose-50 text-rose-700 border-rose-200"
+                  )}>
+                    {actionMsg.text}
+                  </div>
+                )}
                 <TabsContent value="overview" className="space-y-8 mt-0 animate-in fade-in slide-in-from-bottom-4">
                    <div className="grid grid-cols-2 gap-6">
                       <div className="p-6 bg-white rounded-3xl border border-astro-gold/10 shadow-sm space-y-2">
-                         <p className="text-[10px] font-bold uppercase tracking-widest text-astro-navy/40">Technical Prowess</p>
+                         <p className="text-[10px] font-bold uppercase tracking-widest text-astro-navy/40">MCQ Score (Scoring)</p>
                          <p className="text-3xl font-serif font-bold text-astro-navy">
-                            {report?.mcqSessions?.[0]?.adjustedScore?.toFixed(0) || '0'}%
+                            {Number(report?.mcqSessions?.[0]?.adjustedScore || 0).toFixed(0)}%
                          </p>
                       </div>
                       <div className="p-6 bg-white rounded-3xl border border-astro-gold/10 shadow-sm space-y-2">
-                         <p className="text-[10px] font-bold uppercase tracking-widest text-astro-navy/40">Communication</p>
+                         <p className="text-[10px] font-bold uppercase tracking-widest text-astro-navy/40">Behavior Review (No Weight)</p>
                          <p className="text-3xl font-serif font-bold text-astro-navy">
                             {report?.mockSessions?.[0]?.aiScores ? 
-                              ((Object.values(report.mockSessions[0].aiScores).reduce((a: any, b: any) => (a as number) + (b as number), 0) as number) / 0.6).toFixed(0) 
+                              (Object.values(report.mockSessions[0].aiScores).reduce<number>((a, b) => a + (Number(b) || 0), 0) / 6).toFixed(0) 
                               : '0'}%
                          </p>
                       </div>
@@ -253,7 +269,7 @@ export default function CandidateDetailDrawer({ isOpen, onClose, candidateId, on
                                onClick={() => {
                                  const url = `${window.location.origin}/login`;
                                  navigator.clipboard.writeText(url);
-                                 alert('Portal link copied to clipboard!');
+                                 setActionMsg({ type: 'success', text: 'Portal link copied to clipboard.' });
                                }}
                             >
                                <Key className="w-3.5 h-3.5" /> Portal Link
@@ -273,9 +289,9 @@ export default function CandidateDetailDrawer({ isOpen, onClose, candidateId, on
                      report.mockSessions.map((session: any) => (
                        <div key={session._id} className="bg-white rounded-3xl border border-astro-gold/10 overflow-hidden shadow-sm">
                          <div className="p-4 bg-astro-cream/50 border-b border-astro-gold/10 flex justify-between items-center">
-                            <h5 className="text-[10px] font-bold uppercase tracking-widest text-astro-navy">{session.name} Simulation</h5>
+                            <h5 className="text-[10px] font-bold uppercase tracking-widest text-astro-navy">{session.personaName || session.personaType || 'Client'} Simulation</h5>
                             <Badge className="bg-astro-navy text-astro-gold text-[8px] uppercase">
-                               Avg: {session.aiScores ? ((Object.values(session.aiScores).reduce((a: any, b: any) => (a as number) + (b as number), 0) as number) / 6).toFixed(1) : 'N/A'}
+                               Avg: {session.aiScores ? (Object.values(session.aiScores).reduce<number>((a, b) => a + (Number(b) || 0), 0) / 6).toFixed(1) : 'N/A'}
                             </Badge>
                          </div>
                          <div className="p-6 space-y-4">
@@ -364,7 +380,7 @@ export default function CandidateDetailDrawer({ isOpen, onClose, candidateId, on
                                   <p className="text-[9px] uppercase font-bold text-white/30 tracking-widest">Mid-Cap Proj.</p>
                                   <p className="text-xl font-bold text-astro-gold">₹{candidate.earningCard?.projectedMonthlyEarnings?.mid?.toLocaleString() ?? '0'}</p>
                                </div>
-                               <Button variant="link" className="text-astro-gold text-xs p-0 font-bold uppercase tracking-widest">Details View</Button>
+                               <Button variant="link" onClick={() => setIsEarningModalOpen(true)} className="text-astro-gold text-xs p-0 font-bold uppercase tracking-widest">Details View</Button>
                             </div>
                          </div>
                       </div>

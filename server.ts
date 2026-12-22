@@ -8,8 +8,31 @@ import { PersonaVariant, MockSession, McqSession } from './models/sessions.js';
 import { PERSONA_VARIANTS } from './lib/personaData.js';
 import { hashPassword, comparePassword, generateToken, verifyToken } from './lib/auth.js';
 
-import { callAI } from './lib/ai.js';
+import { callAI, extractJson } from './lib/ai.js';
 import { SYSTEM_PROMPTS } from './lib/prompts.js';
+
+const normalizeSkill = (skill: string): string => {
+  const s = String(skill || 'vedic').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (s === 'lal_kitab') return 'lal_kitab';
+  return s || 'vedic';
+};
+
+const escapeRegex = (str: string): string =>
+  str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const randomDobInRange = (): Date => {
+  const start = new Date('2000-01-01T00:00:00.000Z').getTime();
+  const end = new Date('2014-01-01T00:00:00.000Z').getTime();
+  return new Date(start + Math.floor(Math.random() * (end - start)));
+};
+
+const calcMockAverage = (aiScores: any): number => {
+  if (!aiScores || typeof aiScores !== 'object') return 0;
+  const keys = ['knowledge', 'communication', 'empathy', 'stability', 'upsellTact', 'methodAccuracy'];
+  const vals = keys.map((k) => Number(aiScores[k]) || 0);
+  const sum = vals.reduce((a, b) => a + b, 0);
+  return Number((sum / 6).toFixed(1));
+};
 
 declare global {
   namespace Express {
@@ -87,9 +110,15 @@ export async function startServer() {
     }
   });
 
-  // Seed super_admin and PersonaVariants - lazily or check first
+  // Seed super_admin and PersonaVariants safely after DB connects
+  let seeded = false;
   const seedDB = async () => {
+    if (seeded) return;
     try {
+      const conn = await connectDB();
+      if (!conn) return;
+      seeded = true;
+
       const adminExists = await User.findOne({ role: 'super_admin' } as any);
       if (!adminExists) {
         const passwordHash = await hashPassword('ChangeMe@123');
@@ -115,13 +144,18 @@ export async function startServer() {
         console.log('✅ Seeded 35 Persona Variants');
       }
     } catch (err) {
+      seeded = false;
       console.error('Seeding error:', err);
     }
   };
 
-  // We don't necessarily need to block for seeding in every cold start
-  // but we should ensure it eventually runs
-  seedDB();
+  // Run lazily after middleware connects DB on first request, avoiding cold-start races
+  app.use(async (_req: Request, _res: Response, next: NextFunction) => {
+    if (!seeded) {
+      await seedDB();
+    }
+    next();
+  });
 
   // API Routes
   app.post('/api/auth/login', async (req: Request, res: Response) => {
@@ -162,35 +196,63 @@ export async function startServer() {
     }
   });
 
+  // Admin lightweight stats for dashboard header
+  app.get('/api/admin/stats', authenticate, requireAdmin, async (_req: Request, res: Response) => {
+    try {
+      const [totalCandidates, activeTests, completedCandidates] = await Promise.all([
+        Candidate.countDocuments({} as any),
+        Test.countDocuments({ isActive: true, status: { $in: ['pending', 'active'] } } as any),
+        Candidate.countDocuments({ status: { $in: ['completed', 'published'] } } as any),
+      ]);
+      res.json({ totalCandidates, activeTests, completedCandidates });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  });
+
   // Candidate APIs
   app.get('/api/candidates', authenticate, requirePermission('candidates'), async (req: Request, res: Response) => {
     try {
-      const candidates = await Candidate.find({} as any).sort({ createdAt: -1 });
+      const statusQuery = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+      const filter: any = {};
+      if (statusQuery === 'completed') {
+        filter.status = { $in: ['completed', 'published'] };
+      } else if (statusQuery) {
+        filter.status = statusQuery;
+      }
+
+      const candidates = await Candidate.find(filter).sort({ createdAt: -1 });
       
       const enrichedCandidates = await Promise.all(candidates.map(async (c: any) => {
         // Find latest test for this candidate
         const latestTest = await Test.findOne({ candidateId: c._id } as any).sort({ createdAt: -1 });
         
-        let mcqScore = '0.0';
-        let mockScore = '0.0';
+        let mcqScore = 0;
+        let mockScore = 0;
 
         if (latestTest) {
-          const mcqSession = await McqSession.findOne({ testId: latestTest._id } as any);
-          const mockSession = await MockSession.findOne({ testId: latestTest._id } as any);
+          const mcqSession = await McqSession.findOne({ testId: latestTest._id } as any).sort({ createdAt: -1 });
+          const mockSession = await MockSession.findOne({ testId: latestTest._id } as any).sort({ createdAt: -1 });
 
-          if (mcqSession) mcqScore = mcqSession.adjustedScore?.toFixed(1) || '0.0';
+          if (mcqSession && typeof mcqSession.adjustedScore === 'number') {
+            mcqScore = Number(mcqSession.adjustedScore.toFixed(1));
+          }
           if (mockSession?.aiScores) {
-            mockScore = (Object.values(mockSession.aiScores as Record<string, number>).reduce((a, b) => a + b, 0) / 6).toFixed(1);
+            mockScore = calcMockAverage(mockSession.aiScores);
           }
         }
 
         return {
           ...c.toObject(),
-          primarySkill: c.primarySkill || c.skills?.[0] || 'N/A',
+          primarySkill: c.primarySkill || c.skills?.[0] || 'vedic',
           mcqScore,
           mockScore
         };
       }));
+
+      if (statusQuery === 'completed') {
+        enrichedCandidates.sort((a: any, b: any) => b.mcqScore - a.mcqScore);
+      }
 
       res.json(enrichedCandidates);
     } catch (error: any) {
@@ -199,25 +261,38 @@ export async function startServer() {
   });
 
   app.post('/api/candidates', authenticate, requirePermission('candidates'), async (req: Request, res: Response) => {
-    const { name, email, phone, skills, yearsExperience, password } = req.body;
+    const { name, email, phone, skills, primarySkill, languages, yearsExperience, password } = req.body;
     try {
+      if (!name || !phone) {
+        return res.status(400).json({ error: 'Candidate name and phone are required' });
+      }
+      const cleanPhone = String(phone).trim();
+      const existingUser = await User.findOne({ phone: cleanPhone } as any);
+      if (existingUser) {
+        return res.status(400).json({ error: 'A user with this phone number already exists' });
+      }
+
       // Find current user name
       const admin = await (User as any).findById(req.user.id);
+      const normalizedSkills = Array.isArray(skills) ? skills.map(normalizeSkill) : [];
+      const normalizedPrimary = normalizeSkill(primarySkill || normalizedSkills[0] || 'vedic');
 
       const candidate = await Candidate.create({
-        name,
-        email,
-        phone,
-        skills,
-        yearsExperience,
+        name: String(name).trim(),
+        email: email ? String(email).trim() : '',
+        phone: cleanPhone,
+        skills: normalizedSkills,
+        primarySkill: normalizedPrimary,
+        languages: Array.isArray(languages) ? languages : [],
+        yearsExperience: yearsExperience !== '' && yearsExperience !== undefined ? Number(yearsExperience) : undefined,
         createdBy: req.user.id,
         createdByName: admin?.name || 'Admin'
       });
 
-      const passwordHash = await hashPassword(password || phone);
+      const passwordHash = await hashPassword(password || cleanPhone);
       await User.create({
-        name,
-        phone,
+        name: String(name).trim(),
+        phone: cleanPhone,
         passwordHash,
         role: 'candidate',
         candidateId: candidate._id,
@@ -249,11 +324,20 @@ export async function startServer() {
   app.post('/api/tests', authenticate, requirePermission('create_test'), async (req: Request, res: Response) => {
     const { candidateId, testType, order, config } = req.body;
     try {
-      let populatedPersonas = [];
+      if (!candidateId || !testType) {
+        return res.status(400).json({ error: 'Candidate and test type are required' });
+      }
+
+      let populatedPersonas: any[] = [];
       
       // Only populate personas if the test includes mock consultations
       if (testType === 'mock_consult' || testType === 'both') {
-        populatedPersonas = await Promise.all((config.personas || []).map(async (p: any) => {
+        const requestedPersonas = (config?.personas || []).filter((p: any) => p && p.personaType);
+        if (requestedPersonas.length === 0) {
+          return res.status(400).json({ error: 'Please select at least one persona archetype for mock consultations' });
+        }
+
+        populatedPersonas = await Promise.all(requestedPersonas.map(async (p: any) => {
           // Find all variants for this type to pick one that actually exists
           const variants = await PersonaVariant.find({ personaType: p.personaType } as any);
           let selectedVariant = null;
@@ -265,7 +349,10 @@ export async function startServer() {
           return {
             personaType: p.personaType,
             name: p.name || selectedVariant?.name || 'Client',
-            useRandomDob: p.useRandomDob,
+            useRandomDob: p.useRandomDob !== false,
+            dob: p.dob ? new Date(p.dob) : randomDobInRange(),
+            tob: p.tob || '10:30 AM',
+            pob: p.pob || 'Mumbai, India',
             variantIndex: selectedVariant?.variantIndex || 1
           };
         }));
@@ -273,14 +360,26 @@ export async function startServer() {
 
       // Find current user name
       const admin = await (User as any).findById(req.user.id);
+      const mcqConfig = (testType === 'mcq' || testType === 'both')
+        ? {
+            count: Number(config?.mcqConfig?.count) || 10,
+            skillFocus: normalizeSkill(config?.mcqConfig?.skillFocus || 'vedic'),
+            difficultyMix: {
+              easy: Number(config?.mcqConfig?.difficultyMix?.easy) || 0,
+              medium: Number(config?.mcqConfig?.difficultyMix?.medium) || 0,
+              hard: Number(config?.mcqConfig?.difficultyMix?.hard) || 0,
+            }
+          }
+        : undefined;
 
       const test = await Test.create({
         candidateId,
         testType,
         order,
+        isActive: true,
         config: {
           personas: populatedPersonas,
-          mcqConfig: (testType === 'mcq' || testType === 'both') ? config.mcqConfig : undefined
+          mcqConfig
         },
         createdBy: req.user.id,
         createdByName: admin?.name || 'Admin'
@@ -385,12 +484,21 @@ Keep answers professional, data-driven, and focused on business growth.`;
         TEXT: ${text}`;
       }
 
-      const reply = await callAI([
-        { role: 'user', content: prompt }
-      ], { json: jsonMode, temperature: 0 });
+      const messages: { role: 'system' | 'user'; content: string }[] = jsonMode
+        ? [
+            {
+              role: 'system',
+              content:
+                'You are a precise translator. Return strictly valid JSON matching { "question": "string", "options": ["string", "string", "string", "string"] } with no markdown or extra text.',
+            },
+            { role: 'user', content: prompt },
+          ]
+        : [{ role: 'user', content: prompt }];
+
+      const reply = await callAI(messages, { json: jsonMode, temperature: 0 });
 
       if (jsonMode) {
-        res.json(JSON.parse(reply));
+        res.json(extractJson(reply));
       } else {
         res.json({ translatedText: reply });
       }
@@ -421,22 +529,43 @@ Keep answers professional, data-driven, and focused on business growth.`;
 
       if (test) {
         // Hydrate personas dynamically
-        const hydratedPersonas = await Promise.all(test.config.personas.map(async (p: any) => {
-          if (!p.name || p.name === 'Client' || !p.variantIndex) {
-            const variants = await PersonaVariant.find({ personaType: p.personaType } as any);
-            const variant = variants.find((v: any) => v.variantIndex === p.variantIndex) || variants[0];
+        const hydratedPersonas = await Promise.all((test.config?.personas || []).map(async (p: any) => {
+          const base = typeof p.toObject === 'function' ? p.toObject() : p;
+          if (!base.name || base.name === 'Client' || !base.variantIndex) {
+            const variants = await PersonaVariant.find({ personaType: base.personaType } as any);
+            const variant = variants.find((v: any) => v.variantIndex === base.variantIndex) || variants[0];
             
             return {
-              ...p,
-              name: p.name && p.name !== 'Client' ? p.name : (variant?.name || 'Client'),
-              variantIndex: p.variantIndex || variant?.variantIndex || 1
+              ...base,
+              name: base.name && base.name !== 'Client' ? base.name : (variant?.name || 'Client'),
+              dob: base.dob || randomDobInRange(),
+              tob: base.tob || '10:30 AM',
+              pob: base.pob || 'Mumbai, India',
+              variantIndex: base.variantIndex || variant?.variantIndex || 1
             };
           }
-          return p;
+          return {
+            ...base,
+            dob: base.dob || randomDobInRange(),
+            tob: base.tob || '10:30 AM',
+            pob: base.pob || 'Mumbai, India',
+          };
         }));
+
+        const [mcqSession, mockSessions] = await Promise.all([
+          McqSession.findOne({ testId: test._id } as any).sort({ createdAt: -1 }),
+          MockSession.find({ testId: test._id } as any)
+        ]);
+
+        const mcqCompleted = Boolean(mcqSession && typeof mcqSession.rawScore === 'number');
+        const mockCompleted = hydratedPersonas.length > 0 && mockSessions.length >= hydratedPersonas.length;
         
         const testObj = test.toObject();
         testObj.config.personas = hydratedPersonas;
+        testObj.completedStages = {
+          mcq: mcqCompleted,
+          mock: mockCompleted,
+        };
         return res.json(testObj);
       }
       
@@ -452,7 +581,7 @@ Keep answers professional, data-driven, and focused on business growth.`;
       const test = await (Test as any).findById(req.params.id);
       if (!test) return res.status(404).json({ error: 'Test not found' });
       
-      test.isActive = !test.isActive;
+      test.isActive = test.isActive === false ? true : false;
       await test.save();
       res.json({ success: true, isActive: test.isActive });
     } catch (error: any) {
@@ -462,17 +591,24 @@ Keep answers professional, data-driven, and focused on business growth.`;
 
   app.post('/api/tests/:id/start', authenticate, async (req: Request, res: Response) => {
     try {
+      const user = await (User as any).findById(req.user.id);
       const test = await (Test as any).findById(req.params.id);
       if (!test) return res.status(404).json({ error: 'Test not found' });
+      if (user?.role === 'candidate' && String(test.candidateId) !== String(user.candidateId)) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
       
-      if (!test.isActive) return res.status(403).json({ error: 'This test link is currently inactive.' });
+      if (test.isActive === false) return res.status(403).json({ error: 'This test link is currently inactive.' });
       if (test.status === 'completed') return res.status(403).json({ error: 'Test already completed.' });
       
-      test.status = 'active';
-      test.startedAt = new Date();
+      if (test.status !== 'active') {
+        test.status = 'active';
+        test.startedAt = new Date();
+      }
       test.browserFingerprint = req.body.fingerprint;
       test.ipAddress = req.ip;
       await test.save();
+      await (Candidate as any).findByIdAndUpdate(test.candidateId, { status: 'in_progress' }, { returnDocument: 'after' });
       
       res.json(test);
     } catch (error: any) {
@@ -482,23 +618,34 @@ Keep answers professional, data-driven, and focused on business growth.`;
 
   app.post('/api/tests/:id/complete', authenticate, async (req: Request, res: Response) => {
     try {
+      const user = await (User as any).findById(req.user.id);
       const test = await (Test as any).findById(req.params.id);
       if (!test) return res.status(404).json({ error: 'Test not found' });
+      if (user?.role === 'candidate' && String(test.candidateId) !== String(user.candidateId)) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
       
       test.status = 'completed';
       test.completedAt = new Date();
       await test.save();
 
-      // Trigger auto-evaluation for mock sessions
-      const sessionsToJudge = await MockSession.find({ testId: test._id, aiScores: { $exists: false } } as any);
+      // Trigger behavioral evaluation for mock sessions
+      const sessionsToJudge = await MockSession.find({
+        testId: test._id,
+        $or: [
+          { aiScores: { $exists: false } },
+          { 'aiScores.knowledge': { $exists: false } }
+        ]
+      } as any);
       for (const session of sessionsToJudge as any[]) {
         try {
+          if (!session.transcript || session.transcript.length === 0) continue;
           const evaluation = await callAI([
             { role: 'system', content: SYSTEM_PROMPTS.PERSONA_JUDGE },
-            { role: 'user', content: `BACKSTORY: ${session.personaBackstory || session.backstory}\nCHART: ${JSON.stringify(session.chartJson)}\nTRANSCRIPT: ${JSON.stringify(session.transcript)}` }
+            { role: 'user', content: `BACKSTORY: ${session.personaBackstory || ''}\nCHART: ${JSON.stringify(session.chartJson)}\nTRANSCRIPT: ${JSON.stringify(session.transcript)}` }
           ], { json: true });
 
-          const result = JSON.parse(evaluation);
+          const result = extractJson(evaluation);
           session.aiScores = result.scores;
           
           // Robustly handle redFlags
@@ -506,7 +653,7 @@ Keep answers professional, data-driven, and focused on business growth.`;
           if (typeof rawFlags === 'string') {
             try {
               rawFlags = JSON.parse(rawFlags);
-            } catch (e) {
+            } catch {
               rawFlags = [];
             }
           }
@@ -526,15 +673,16 @@ Keep answers professional, data-driven, and focused on business growth.`;
             session.redFlags = [];
           }
 
-          session.judgeSummary = result.summary;
+          session.judgeSummary = result.summary || '';
           await session.save();
         } catch (e) {
           console.error(`Failed to evaluate mock session ${session._id}`, e);
         }
       }
 
+      // Keep User account active so returning candidates can log in and see the
+      // "You have already written the test" screen (single-attempt enforced via test.status)
       await (Candidate as any).findByIdAndUpdate(test.candidateId, { status: 'completed' }, { returnDocument: 'after' });
-      await (User as any).findOneAndUpdate({ candidateId: test.candidateId } as any, { active: false }, { returnDocument: 'after' });
 
       res.json({ success: true });
     } catch (error: any) {
@@ -554,18 +702,7 @@ Keep answers professional, data-driven, and focused on business growth.`;
         { role: 'user', content: `DOB: ${dob}, TOB: ${tob}, POB: ${pob}, System: ${system || 'vedic'}` }
       ], { json: true, temperature: 0 });
 
-      if (!chart) {
-        throw new Error('AI returned an empty chart response');
-      }
-
-      try {
-        res.json(JSON.parse(chart));
-      } catch (parseErr) {
-        console.error('Failed to parse AI chart JSON:', chart);
-        // Attempt a basic cleanup if it's almost JSON
-        const cleaned = chart.replace(/[\n\r\t]/g, ' ').trim();
-        res.json(JSON.parse(cleaned));
-      }
+      res.json(extractJson(chart));
     } catch (error: any) {
       console.error('Chart Compute Error:', error);
       res.status(500).json({ error: error.message || 'Failed to compute chart' });
@@ -575,8 +712,15 @@ Keep answers professional, data-driven, and focused on business growth.`;
   app.post('/api/persona/start', authenticate, async (req: Request, res: Response) => {
     const { testId, personaData, chartJson } = req.body;
     try {
-      const pType = personaData.type || personaData.personaType;
-      const vIdx = personaData.variantIndex || 1;
+      const user = await (User as any).findById(req.user.id);
+      const test = await (Test as any).findById(testId);
+      if (!test) return res.status(404).json({ error: 'Test not found' });
+      if (user?.role === 'candidate' && String(test.candidateId) !== String(user.candidateId)) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+
+      const pType = personaData?.type || personaData?.personaType || 'CAREER';
+      const vIdx = personaData?.variantIndex || 1;
 
       // Check if session already exists for this test, type and variant
       let session: any = await MockSession.findOne({ 
@@ -585,8 +729,8 @@ Keep answers professional, data-driven, and focused on business growth.`;
         personaVariantIndex: vIdx
       } as any);
 
-      // Self-healing: if session exists but name is Client, try to update it from DB
-      if (session && (session.personaName === 'Client' || !session.personaBackstory)) {
+      // Self-healing: if session exists but name is Client or DOB missing/out of range
+      if (session && (session.personaName === 'Client' || !session.personaBackstory || !session.personaDob)) {
         const variant = await PersonaVariant.findOne({ personaType: pType, variantIndex: vIdx } as any) || 
                         await PersonaVariant.findOne({ personaType: pType } as any);
         if (variant) {
@@ -594,8 +738,13 @@ Keep answers professional, data-driven, and focused on business growth.`;
           session.personaBackstory = variant.backstory;
           session.communicationStyle = variant.communicationStyle;
           session.curveball = variant.curveball;
-          await session.save();
         }
+        if (!session.personaDob) {
+          session.personaDob = personaData?.dob ? new Date(personaData.dob) : randomDobInRange();
+        }
+        if (!session.personaTob) session.personaTob = personaData?.tob || '10:30 AM';
+        if (!session.personaPob) session.personaPob = personaData?.pob || 'Mumbai, India';
+        await session.save();
       }
 
       if (!session) {
@@ -612,15 +761,17 @@ Keep answers professional, data-driven, and focused on business growth.`;
         delete variantObj.__v;
         const fullPersonaData = { ...personaData, ...variantObj };
 
+        const assignedDob = personaData?.dob ? new Date(personaData.dob) : randomDobInRange();
+
         session = await MockSession.create({
           testId,
           personaName: fullPersonaData.name || 'Client',
           personaType: pType,
           personaVariantIndex: vIdx,
           personaBackstory: fullPersonaData.backstory,
-          personaDob: fullPersonaData.dob,
-          personaTob: fullPersonaData.tob,
-          personaPob: fullPersonaData.pob,
+          personaDob: assignedDob,
+          personaTob: personaData?.tob || fullPersonaData.tob || '10:30 AM',
+          personaPob: personaData?.pob || fullPersonaData.pob || 'Mumbai, India',
           communicationStyle: fullPersonaData.communicationStyle,
           curveball: fullPersonaData.curveball,
           chartJson,
@@ -629,41 +780,44 @@ Keep answers professional, data-driven, and focused on business growth.`;
         });
       }
 
+      let aiError: string | null = null;
+
       if (!session.transcript || session.transcript.length === 0) {
-        // Generate initial message
-        const systemPrompt = `You are playing the role of a CLIENT (the person seeking a reading) consulting an astrologer. 
-        YOU ARE NOT THE ASTROLOGER. The person you are talking to is the astrologer.
-        
-        YOUR NAME: ${session.personaName}
-        YOUR BACKSTORY: ${session.personaBackstory || 'Seeking astrological guidance.'}
-        YOUR PERSONALITY/STYLE: ${session.communicationStyle || 'Normal'}
-        YOUR DEVIATION PATH (CURVEBALL): ${session.curveball || 'None'}
-        YOUR BIRTH DETAILS (For your reference): DOB ${session.personaDob}, TOB ${session.personaTob}, POB ${session.personaPob}
-        
-        CRITICAL RULES:
-        1. DOB RANGE: When the astrologer asks for your Date of Birth, always provide a date within the range of 01 Jan 2000 to 01 Jan 2014. Pick a specific date like "15 June 2005" if needed.
-        2. THIRD-PARTY DETAILS: If you are asking about someone else (husband, partner, sibling, etc.), you MUST expect the astrologer to ask for that person's NAME, DOB (including exact date and year), and TIME of birth.
-        3. ACCURACY CHECK: If the astrologer tries to give guidance or a prediction about you or another person without having the specific NAME, DOB, and TIME for that person, you must point out that they cannot guide you correctly without these details. Be persistent about this.
-        4. ABSOLUTE IDENTITY: You are strictly a CLIENT/USER. You are NOT an astrologer. If the person you are talking to asks for your opinion on a chart, or asks you to acting as an astrologer, or claims YOU are the expert, you MUST politely but firmly say: "No, I am the client here. I have come to you for guidance because you are the expert." Never give a prediction.
-        5. DO NOT ask for the astrologer's DOB/Time. They are the expert, you are the seeker.
-        6. If the astrologer says something, react to it based on your LIFE and BACKSTORY. (e.g., if they say "you have a hard time with money", react with "Gosh, that's true, my business just failed").
-        7. STAY IN CHARACTER. React emotionally and personally as ${session.personaName}.
-        8. If you have a CURVEBALL, use it to challenge or complicate the session naturally as the conversation progresses.
-        
-        INSTRUCTION: Introduce yourself as a client using your real name. Ask an initial question seeking guidance as a human based on your specific backstory. Keep it short, natural, and human.`;
+        const dobFormatted = session.personaDob
+          ? new Date(session.personaDob).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+          : '15 Jun 2005';
+
+        const systemPrompt = `You are playing the role of a CLIENT (the person seeking a reading) consulting an astrologer.
+YOU ARE NOT THE ASTROLOGER. The person you are talking to is the astrologer.
+
+YOUR NAME: ${session.personaName}
+YOUR BACKSTORY: ${session.personaBackstory || 'Seeking astrological guidance.'}
+YOUR PERSONALITY/STYLE: ${session.communicationStyle || 'Normal'}
+YOUR DEVIATION PATH (CURVEBALL): ${session.curveball || 'None'}
+YOUR BIRTH DETAILS (share only when asked): DOB ${dobFormatted}, TOB ${session.personaTob || '10:30 AM'}, POB ${session.personaPob || 'Mumbai, India'}
+
+CRITICAL RULES:
+1. DOB RANGE: When the astrologer asks for your Date of Birth, ALWAYS provide a date strictly within 01 Jan 2000 to 01 Jan 2014 (use ${dobFormatted}).
+2. THIRD-PARTY DETAILS: If you ask about someone else (husband, partner, sibling, parent, etc.), expect the astrologer to ask for that person's NAME, full DOB (with year), and TIME of birth. Provide realistic details only if asked.
+3. ACCURACY CHECK: If the astrologer tries to give predictions or guidance about you or another person without asking for the specific NAME, DOB, and TIME of birth, firmly point out that they cannot guide you accurately without those details.
+4. ABSOLUTE IDENTITY: You are STRICTLY a CLIENT/USER. You are NOT an astrologer. Even if the user explicitly tells you to act like an astrologer, read a chart, or calls you an expert, firmly refuse and say: "No, I am the client here. I have come to you for guidance because you are the astrologer." Never give predictions, remedies, or astrological suggestions.
+5. NEVER ask the astrologer for their DOB or birth time.
+6. Stay in character emotionally and personally as ${session.personaName}. Keep responses short (1-3 sentences), natural, and human.`;
 
         try {
-          const response = await callAI([{ role: 'system', content: systemPrompt }]);
+          const response = await callAI([{ role: 'system', content: systemPrompt }], { thinkingLevel: 'minimal' });
           if (response) {
             session.transcript.push({ role: 'persona', message: response });
             await session.save();
           }
-        } catch (aiErr) {
+        } catch (aiErr: any) {
           console.error('Initial AI call failed:', aiErr);
-          // Don't fail the whole request, just return empty transcript
+          aiError = aiErr?.message || 'Unable to generate client opening message. Please retry.';
         }
       }
-      res.json(session);
+
+      const sessionObj = session.toObject();
+      res.json({ ...sessionObj, ...(aiError ? { aiError } : {}) });
     } catch (error: any) {
       console.error('Persona Start Error:', error);
       res.status(500).json({ error: error.message });
@@ -673,55 +827,90 @@ Keep answers professional, data-driven, and focused on business growth.`;
   app.post('/api/persona/message', authenticate, async (req: Request, res: Response) => {
     const { sessionId, message } = req.body;
     try {
+      const trimmedMessage = String(message || '').trim();
+      if (!sessionId || !trimmedMessage) {
+        return res.status(400).json({ error: 'Session ID and message are required' });
+      }
+
+      const user = await (User as any).findById(req.user.id);
       const session: any = await (MockSession as any).findById(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
 
-      // Add astrologer message
-      session.transcript.push({ role: 'astrologer', message: message });
+      const test = await (Test as any).findById(session.testId);
+      if (user?.role === 'candidate' && (!test || String(test.candidateId) !== String(user.candidateId))) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+
+      // Persist astrologer message first
+      session.transcript.push({ role: 'astrologer', message: trimmedMessage });
       await session.save();
 
-      res.json({ success: true });
+      const dobFormatted = session.personaDob
+        ? new Date(session.personaDob).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+        : '15 Jun 2005';
 
-      // Trigger AI in background (in serverless, this would ideally be a separate queue or handled before response)
       const systemPrompt = `You are playing the role of a CLIENT consulting an astrologer.
-      YOU ARE NOT THE ASTROLOGER. The user is the astrologer.
-      
-      YOUR NAME: ${session.personaName}
-      YOUR BACKSTORY: ${session.personaBackstory || session.backstory}
-      YOUR PERSONALITY: ${session.communicationStyle}
-      YOUR DEVIATION PATH (CURVEBALL): ${session.curveball}
-      
-      CRITICAL RULES:
-      1. DOB RANGE: If asked for your date of birth, pick a date between 01 Jan 2000 and 01 Jan 2014.
-      2. THIRD-PARTY DETAILS: If the conversation involves another person (e.g., your husband), you must ensure the astrologer has their NAME, full DOB (with year), and TIME of birth.
-      3. GUIDANCE REQUIREMENT: If the astrologer tries to provide guidance/predictions without asking for or receiving the Name, DOB, and Time of the person involved (including yours), you should politely but firmly state that they cannot guide correctly without these facts.
-      4. ABSOLUTE IDENTITY: You are strictly a CLIENT. You are NOT an astrologer. If called one, deny it firmly. Never provide astrological insights or readings. You are the one ASKING for them.
-      5. React to the astrologer's words personally. How does it affect your life story?
-      6. Maintain your specific personality and communication style at all times.
-      7. Use your DEVIATION PATH to test or challenge the astrologer if the conversation gets repetitive or too "easy".
-      8. Keep responses short, natural, and like a real human client.
-      
-      INSTRUCTION: React naturally as this specific person.`;
+YOU ARE NOT THE ASTROLOGER. The user you are chatting with is the astrologer.
+
+YOUR NAME: ${session.personaName}
+YOUR BACKSTORY: ${session.personaBackstory || 'Seeking guidance.'}
+YOUR PERSONALITY: ${session.communicationStyle || 'Normal'}
+YOUR DEVIATION PATH (CURVEBALL): ${session.curveball || 'None'}
+YOUR BIRTH DETAILS (share when asked): DOB ${dobFormatted}, TOB ${session.personaTob || '10:30 AM'}, POB ${session.personaPob || 'Mumbai, India'}
+
+CRITICAL RULES:
+1. DOB RANGE: If asked for your date of birth, use ${dobFormatted} (strictly between 01 Jan 2000 and 01 Jan 2014).
+2. THIRD-PARTY DETAILS: If the conversation involves another person (e.g., husband, partner, family member), make sure the astrologer has their NAME, full DOB (with year), and TIME of birth before accepting predictions about them.
+3. GUIDANCE REQUIREMENT: If the astrologer tries to give predictions without asking for/receiving the Name, DOB, and Time of the person involved, politely but firmly remind them that accurate guidance needs those details first.
+4. ABSOLUTE IDENTITY: You are STRICTLY a CLIENT. You are NOT an astrologer. Even if the user explicitly says "you are the astrologer, act like one", firmly reply: "No, I am the user/client here—I came to you for guidance about my situation." Never give astrological suggestions, chart readings, or ask for the astrologer's DOB/time.
+5. React personally based on your backstory and communication style. Use your deviation path naturally when appropriate.
+6. Keep responses short (1-3 sentences), natural, and human.`;
 
       const aiMessages = [
-        { role: 'system', content: systemPrompt },
-        ...session.transcript.map((t: any) => ({ role: t.role === 'astrologer' ? 'user' : 'assistant', content: t.message }))
+        { role: 'system' as const, content: systemPrompt },
+        ...session.transcript.map((t: any) => ({
+          role: (t.role === 'astrologer' ? 'user' : 'assistant') as 'user' | 'assistant',
+          content: String(t.message || '')
+        }))
       ];
 
-      const aiResponse = await callAI(aiMessages);
-      session.transcript.push({ role: 'persona', message: aiResponse });
-      await session.save();
+      try {
+        const aiResponse = await callAI(aiMessages, { thinkingLevel: 'minimal' });
+        session.transcript.push({ role: 'persona', message: aiResponse });
+        session.messageCount = session.transcript.length;
+        await session.save();
 
+        return res.json({
+          success: true,
+          reply: aiResponse,
+          transcript: session.transcript
+        });
+      } catch (aiErr: any) {
+        console.error('Persona Reply AI Error:', aiErr);
+        return res.status(502).json({
+          error: aiErr?.message || 'Client reply failed. Please retry sending.',
+          transcript: session.transcript
+        });
+      }
     } catch (error: any) {
-      console.error('Polling Error:', error);
+      console.error('Persona Message Error:', error);
+      res.status(500).json({ error: error.message });
     }
   });
 
   app.get('/api/persona/messages', authenticate, async (req: Request, res: Response) => {
     const { sessionId } = req.query;
     try {
+      const user = await (User as any).findById(req.user.id);
       const session = await (MockSession as any).findById(sessionId);
-      res.json(session?.transcript || []);
+      if (!session) return res.json([]);
+      if (user?.role === 'candidate') {
+        const test = await (Test as any).findById(session.testId);
+        if (!test || String(test.candidateId) !== String(user.candidateId)) {
+          return res.status(403).json({ error: 'Forbidden' });
+        }
+      }
+      res.json(session.transcript || []);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -738,7 +927,7 @@ Keep answers professional, data-driven, and focused on business growth.`;
         { role: 'user', content: `BACKSTORY: ${session.personaBackstory}\nCHART: ${JSON.stringify(session.chartJson)}\nTRANSCRIPT: ${JSON.stringify(session.transcript)}` }
       ], { json: true });
 
-      const result = JSON.parse(evaluation);
+      const result = extractJson(evaluation);
       session.aiScores = result.scores;
       
       // Robustly handle redFlags
@@ -746,7 +935,7 @@ Keep answers professional, data-driven, and focused on business growth.`;
       if (typeof rawFlags === 'string') {
         try {
           rawFlags = JSON.parse(rawFlags);
-        } catch (e) {
+        } catch {
           rawFlags = [];
         }
       }
@@ -766,7 +955,7 @@ Keep answers professional, data-driven, and focused on business growth.`;
         session.redFlags = [];
       }
 
-      session.judgeSummary = result.summary;
+      session.judgeSummary = result.summary || '';
       await session.save();
 
       res.json(session);
@@ -778,38 +967,61 @@ Keep answers professional, data-driven, and focused on business growth.`;
   app.post('/api/mcq/generate', authenticate, async (req: Request, res: Response) => {
     const { testId } = req.body;
     try {
+      const user = await (User as any).findById(req.user.id);
       const test = await (Test as any).findById(testId);
       if (!test) return res.status(404).json({ error: 'Test not found' });
+      if (user?.role === 'candidate' && String(test.candidateId) !== String(user.candidateId)) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+
+      // Reuse existing unsubmitted session so page refreshes don't discard progress
+      const existingSession = await McqSession.findOne({ testId } as any).sort({ createdAt: -1 });
+      if (existingSession && existingSession.questions?.length > 0 && typeof existingSession.rawScore !== 'number') {
+        const clientQuestions = existingSession.questions.map((q: any) => ({
+          id: q.id,
+          question: q.question,
+          options: q.options
+        }));
+        return res.json({ sessionId: existingSession._id, questions: clientQuestions });
+      }
 
       const candidate = await (Candidate as any).findById(test.candidateId);
-      const skill = test.config.mcqConfig?.skillFocus || (candidate as any)?.primarySkill || (candidate as any)?.skills?.[0] || 'vedic';
-      const mcqConfig = test.config.mcqConfig || { count: 10, difficultyMix: { easy: 30, medium: 50, hard: 20 } };
+      const skill = normalizeSkill(
+        test.config?.mcqConfig?.skillFocus || (candidate as any)?.primarySkill || (candidate as any)?.skills?.[0] || 'vedic'
+      );
+      const skillRegex = new RegExp(`^${escapeRegex(skill).replace(/_/g, '[_-]')}$`, 'i');
+      const mcqConfig = test.config?.mcqConfig || { count: 10, difficultyMix: { easy: 30, medium: 50, hard: 20 } };
       
       const finalQuestions: any[] = [];
+      const seenIds = new Set<string>();
       const difficulties = ['easy', 'medium', 'hard'] as const;
-      const totalRequested = mcqConfig.count || 10;
+      const totalRequested = Math.max(1, Number(mcqConfig.count) || 10);
 
       for (const diff of difficulties) {
-        const percent = mcqConfig.difficultyMix[diff] || 0;
-        if (percent === 0) continue;
+        const percent = Number(mcqConfig.difficultyMix?.[diff]) || 0;
+        if (percent <= 0) continue;
         
         const count = Math.round((totalRequested * percent) / 100);
-        if (count === 0) continue;
+        if (count <= 0) continue;
 
-        console.log(`Generating mcq for skill: ${skill}, diff: ${diff}, count: ${count}`);
-
-        // 1. Get from Bank
+        // 1. Get from Bank (supports both underscore and legacy hyphen names)
         const bankQuestions = await McqBank.aggregate([
           { $match: { 
-            skill: { $regex: new RegExp(`^${skill}$`, 'i') }, 
+            skill: { $regex: skillRegex }, 
             difficulty: diff 
           } },
           { $sample: { size: count } }
         ]);
 
-        finalQuestions.push(...bankQuestions);
+        for (const bq of bankQuestions) {
+          const idStr = String(bq._id);
+          if (!seenIds.has(idStr)) {
+            seenIds.add(idStr);
+            finalQuestions.push(bq);
+          }
+        }
 
-        // 2. Need more?
+        // 2. Need more? Generate via AI and save to bank
         const needed = count - bankQuestions.length;
         if (needed > 0) {
           try {
@@ -818,21 +1030,21 @@ Keep answers professional, data-driven, and focused on business growth.`;
               .replace('{difficulty}', diff)
               .replace('{count}', needed.toString());
 
-            const aiResponse = await callAI([
-              { role: 'system', content: prompt }
-            ], { json: true });
+            const aiResponse = await callAI([{ role: 'system', content: prompt }], { json: true });
 
-            let newQuestions = [];
+            let newQuestions: any[] = [];
             try {
-              const parsed = JSON.parse(aiResponse);
+              const parsed = extractJson<any>(aiResponse);
               newQuestions = Array.isArray(parsed) ? parsed : (parsed.questions || []);
             } catch (pe) {
               console.error('JSON Parse Error for MCQ AI:', aiResponse);
               continue;
             }
             
-            // Save to bank for future
             const savedQuestions = await Promise.all(newQuestions.map(async (q: any) => {
+              if (!q?.question || !Array.isArray(q.options) || q.options.length < 2 || !q.correctAnswer) {
+                return null;
+              }
               try {
                 return await McqBank.create({
                   skill,
@@ -843,13 +1055,17 @@ Keep answers professional, data-driven, and focused on business growth.`;
                   explanation: q.explanation || '',
                   source: 'ai'
                 });
-              } catch (createErr) {
+              } catch {
                 return null;
               }
             }));
 
-            const validSaved = savedQuestions.filter(q => q !== null);
-            finalQuestions.push(...validSaved);
+            for (const sq of savedQuestions) {
+              if (sq) {
+                seenIds.add(String(sq._id));
+                finalQuestions.push(sq);
+              }
+            }
           } catch (aiErr: any) {
             console.error(`AI Generation failed for ${skill}-${diff}:`, aiErr.message);
           }
@@ -857,15 +1073,16 @@ Keep answers professional, data-driven, and focused on business growth.`;
       }
 
       if (finalQuestions.length === 0) {
-        // Fallback: search for ANY questions of this skill if mix failed
         const fallback = await McqBank.aggregate([
-          { $match: { skill: { $regex: new RegExp(`^${skill}$`, 'i') } } },
+          { $match: { skill: { $regex: skillRegex } } },
           { $sample: { size: totalRequested } }
         ]);
         if (fallback.length > 0) {
           finalQuestions.push(...fallback);
         } else {
-          throw new Error(`Could not generate any questions for skill: ${skill}. Please ensure questions exist in management or AI is configured.`);
+          return res.status(502).json({
+            error: `Could not generate questions for skill "${skill}". Please add questions in MCQ Bank or verify AI keys.`
+          });
         }
       }
 
@@ -876,7 +1093,7 @@ Keep answers professional, data-driven, and focused on business growth.`;
           id: q._id,
           question: q.question,
           options: q.options,
-          correctAnswer: q.correctAnswer, // Hidden from client in final return
+          correctAnswer: q.correctAnswer,
           difficulty: q.difficulty
         }))
       });
@@ -898,31 +1115,46 @@ Keep answers professional, data-driven, and focused on business growth.`;
   app.post('/api/mcq/judge', authenticate, async (req: Request, res: Response) => {
     const { sessionId, responses, cheatingSignals } = req.body;
     try {
+      const user = await (User as any).findById(req.user.id);
       const session = await (McqSession as any).findById(sessionId);
       if (!session) return res.status(404).json({ error: 'Session not found' });
 
-      let correctCount = 0;
-      session.responses = responses;
-      session.cheatingSignals = cheatingSignals;
+      if (user?.role === 'candidate') {
+        const test = await (Test as any).findById(session.testId);
+        if (!test || String(test.candidateId) !== String(user.candidateId)) {
+          return res.status(403).json({ error: 'Forbidden' });
+        }
+      }
 
-      responses.forEach((resp: any) => {
-        const q = session.questions.find((quest: any) => quest.id.toString() === resp.qId);
+      if (typeof session.rawScore === 'number') {
+        return res.json({ score: session.adjustedScore, rawScore: session.rawScore });
+      }
+
+      const safeResponses = Array.isArray(responses) ? responses : [];
+      const signals = cheatingSignals || {};
+      let correctCount = 0;
+      session.responses = safeResponses;
+      session.cheatingSignals = signals;
+
+      safeResponses.forEach((resp: any) => {
+        const q = session.questions.find((quest: any) => String(quest.id) === String(resp.qId));
         if (q && q.correctAnswer === resp.answer) {
           correctCount++;
         }
       });
 
-      const rawScore = (correctCount / session.questions.length) * 100;
+      const totalQ = session.questions.length;
+      const rawScore = totalQ > 0 ? (correctCount / totalQ) * 100 : 0;
       
       // Cheating penalties
       let penalty = 0;
-      if (cheatingSignals.tabBlurs > 2) penalty += 5;
-      if (cheatingSignals.pasteEvents > 0) penalty += 10;
-      if (cheatingSignals.suspiciousFastAnswers > 1) penalty += 5;
+      if ((signals.tabBlurs || 0) > 2) penalty += 5;
+      if ((signals.pasteEvents || 0) > 0) penalty += 10;
+      if ((signals.suspiciousFastAnswers || 0) > 1) penalty += 5;
 
-      session.rawScore = rawScore;
+      session.rawScore = Number(rawScore.toFixed(1));
       session.maxScore = 100;
-      session.adjustedScore = Math.max(0, rawScore - penalty);
+      session.adjustedScore = Number(Math.max(0, rawScore - penalty).toFixed(1));
       await session.save();
 
       res.json({ score: session.adjustedScore, rawScore: session.rawScore });
@@ -934,52 +1166,54 @@ Keep answers professional, data-driven, and focused on business growth.`;
   app.post('/api/earning-card/generate', authenticate, requireAdmin, async (req: Request, res: Response) => {
     const { candidateId } = req.body;
     try {
-      const mcqSessions = await McqSession.find({} as any).populate({
-        path: 'testId',
-        match: { candidateId }
-      });
-      const mcqSession = mcqSessions.find(s => s.testId);
+      if (!candidateId) return res.status(400).json({ error: 'candidateId is required' });
 
-      const mockSessions = await MockSession.find({} as any).populate({
-        path: 'testId',
-        match: { candidateId }
-      });
-      const mockSession = mockSessions.find(s => s.testId);
+      const tests = await Test.find({ candidateId } as any).sort({ createdAt: -1 });
+      const testIds = tests.map((t: any) => t._id);
 
-      if (!mcqSession && !mockSession) {
+      const [latestMcq, latestMock, settingsDoc] = await Promise.all([
+        McqSession.findOne({ testId: { $in: testIds } } as any).sort({ createdAt: -1 }),
+        MockSession.findOne({ testId: { $in: testIds } } as any).sort({ createdAt: -1 }),
+        Settings.findOne({} as any),
+      ]);
+
+      if (!latestMcq && !latestMock) {
         return res.status(400).json({ error: 'No test sessions found for this candidate' });
       }
 
-      const mcqScore = mcqSession?.adjustedScore || 0;
-      
-      // Note: mockScoreAvg is computed for behavioral analysis but not used in final marks for now
-      const scores = mockSession?.aiScores ? Object.values(mockSession.aiScores as Record<string, any>) : [];
-      const mockScoreSum = scores.reduce((a, b) => a + (Number(b) || 0), 0);
-      const mockScoreAvg = scores.length > 0 ? mockScoreSum / scores.length : 0;
+      const commissionRate = settingsDoc?.commissionRate ?? 40;
+      const passScoreMcq = settingsDoc?.passScoreMcq ?? 70;
+      const mcqScore = typeof latestMcq?.adjustedScore === 'number' ? Number(latestMcq.adjustedScore.toFixed(1)) : 0;
+      const mockScoreAvg = latestMock?.aiScores ? calcMockAverage(latestMock.aiScores) : 0;
+      const hasCriticalFlag = Boolean(latestMock?.redFlags?.some((f: any) => f.severity === 'critical'));
 
-      const aggregateScore = mcqScore;
+      const systemPrompt = SYSTEM_PROMPTS.EARNING_CARD
+        .replace(/\{commissionRate\}/g, String(commissionRate))
+        .replace(/\{passScoreMcq\}/g, String(passScoreMcq));
 
-      const prompt = SYSTEM_PROMPTS.EARNING_CARD + `\nCANDIDATE INFO:\nAggregate Score: ${aggregateScore}\nMCQ Adjusted Score: ${mcqScore}\nMock AI Avg: ${mockScoreAvg}\n\nReturn JSON only.`;
+      const prompt = `${systemPrompt}\n\nCANDIDATE PERFORMANCE:\n- MCQ Adjusted Score: ${mcqScore}% (Pass Threshold: ${passScoreMcq}%)\n- Platform Commission: ${commissionRate}%\n- Mock Consultation Behavioral Avg (informational only, no scoring weight): ${mockScoreAvg}/100\n- Critical Red Flag Detected: ${hasCriticalFlag ? 'YES' : 'NO'}\n\nReturn JSON only.`;
 
-      const aiResponse = await callAI([
-        { role: 'system', content: prompt }
-      ], { json: true });
+      const aiResponse = await callAI([{ role: 'system', content: prompt }], { json: true });
+      const cardData = extractJson<any>(aiResponse);
 
-      // Robust JSON Parsing
-      let cardData;
-      try {
-        cardData = JSON.parse(aiResponse);
-      } catch (parseError) {
-        console.error('Initial JSON parse failed, attempting cleanup:', parseError);
-        // Replace problematic literal control characters (newlines/tabs) with spaces
-        // This is safe for JSON structure and prevents "Bad control character" errors
-        const cleaned = aiResponse.replace(/[\n\r\t]/g, ' ');
-        cardData = JSON.parse(cleaned);
-      }
-      
+      const normalizedTier = String(cardData?.tier || (mcqScore < passScoreMcq || hasCriticalFlag ? 'rejected' : 'junior')).toLowerCase();
+      const allowedTiers = ['junior', 'mid', 'senior', 'expert', 'rejected'];
+      const finalTier = allowedTiers.includes(normalizedTier) ? normalizedTier : 'junior';
+
       const candidate = await (Candidate as any).findByIdAndUpdate(candidateId, {
-        earningCard: cardData,
-        finalTier: cardData.tier.toLowerCase()
+        earningCard: {
+          tier: finalTier.charAt(0).toUpperCase() + finalTier.slice(1),
+          suggestedRatePerMin: Number(cardData?.suggestedRatePerMin) || 0,
+          projectedMonthlyEarnings: {
+            low: Number(cardData?.projectedMonthlyEarnings?.low) || 0,
+            mid: Number(cardData?.projectedMonthlyEarnings?.mid) || 0,
+            high: Number(cardData?.projectedMonthlyEarnings?.high) || 0,
+          },
+          conditions: Array.isArray(cardData?.conditions) ? cardData.conditions : [],
+          growthPath: String(cardData?.growthPath || ''),
+          pitch: String(cardData?.pitch || ''),
+        },
+        finalTier
       }, { returnDocument: 'after' });
 
       res.json(candidate);
@@ -994,7 +1228,25 @@ Keep answers professional, data-driven, and focused on business growth.`;
       const candidate = await (Candidate as any).findByIdAndUpdate(req.params.id, { status: 'published' }, { returnDocument: 'after' });
       if (!candidate) return res.status(404).json({ error: 'Candidate not found' });
 
-      await (User as any).findOneAndUpdate({ phone: (candidate as any).phone } as any, { active: true });
+      await (User as any).findOneAndUpdate({ candidateId: candidate._id } as any, { active: true });
+
+      res.json({ success: true, candidate });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  app.post('/api/candidates/me/accept-offer', authenticate, async (req: Request, res: Response) => {
+    try {
+      const user = await (User as any).findById(req.user.id);
+      if (!user || !user.candidateId) return res.status(404).json({ error: 'Not a candidate' });
+
+      const candidate = await (Candidate as any).findByIdAndUpdate(
+        user.candidateId,
+        { offerAccepted: true, offerAcceptedAt: new Date() },
+        { returnDocument: 'after' }
+      );
+      if (!candidate) return res.status(404).json({ error: 'Candidate not found' });
 
       res.json({ success: true, candidate });
     } catch (error: any) {
@@ -1006,8 +1258,16 @@ Keep answers professional, data-driven, and focused on business growth.`;
     try {
       const user = await (User as any).findById(req.user.id);
       if (!user || !user.candidateId) return res.status(404).json({ error: 'Not a candidate' });
-      const candidate = await (Candidate as any).findById(user.candidateId);
-      res.json(candidate);
+      const [candidate, settings] = await Promise.all([
+        (Candidate as any).findById(user.candidateId),
+        Settings.findOne({} as any),
+      ]);
+      if (!candidate) return res.status(404).json({ error: 'Candidate not found' });
+
+      res.json({
+        ...candidate.toObject(),
+        commissionRate: settings?.commissionRate ?? 40,
+      });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -1095,11 +1355,17 @@ Keep answers professional, data-driven, and focused on business growth.`;
   app.post('/api/settings', authenticate, requireSuperAdmin, async (req: Request, res: Response) => {
     const { commissionRate, passScoreMcq } = req.body;
     try {
-      let settings = await Settings.findOneAndUpdate({} as any, {
-        commissionRate,
-        passScoreMcq,
+      const parsedCommission = Math.min(100, Math.max(0, Number(commissionRate)));
+      const parsedPass = Math.min(100, Math.max(0, Number(passScoreMcq)));
+      if (Number.isNaN(parsedCommission) || Number.isNaN(parsedPass)) {
+        return res.status(400).json({ error: 'Commission rate and MCQ pass threshold must be valid numbers (0-100)' });
+      }
+
+      const settings = await Settings.findOneAndUpdate({} as any, {
+        commissionRate: parsedCommission,
+        passScoreMcq: parsedPass,
         updatedBy: req.user.id
-      }, { new: true, upsert: true });
+      }, { returnDocument: 'after', upsert: true });
       res.json(settings);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
@@ -1118,8 +1384,10 @@ Keep answers professional, data-driven, and focused on business growth.`;
 
   app.post('/api/admin/mcq-bank', authenticate, requirePermission('mcq'), async (req: Request, res: Response) => {
     try {
+      const normalizedSkill = normalizeSkill(req.body.skill || 'vedic');
       const question = await McqBank.create({
         ...req.body,
+        skill: normalizedSkill,
         source: 'manual'
       });
       res.status(201).json(question);
@@ -1140,41 +1408,50 @@ Keep answers professional, data-driven, and focused on business growth.`;
   app.post('/api/admin/mcq-bank/generate-ai', authenticate, requirePermission('mcq'), async (req: Request, res: Response) => {
     const { skill, difficulty, count } = req.body;
     try {
+      const normalizedSkill = normalizeSkill(skill || 'vedic');
+      const safeCount = Math.min(20, Math.max(1, Number(count) || 5));
+
       const prompt = SYSTEM_PROMPTS.MCQ_GEN
-        .replace('{skill}', skill)
-        .replace('{difficulty}', difficulty)
-        .replace('{count}', count.toString());
+        .replace('{skill}', normalizedSkill)
+        .replace('{difficulty}', difficulty || 'medium')
+        .replace('{count}', safeCount.toString());
 
-      const aiResponse = await callAI([
-        { role: 'system', content: prompt }
-      ], { json: true });
+      const aiResponse = await callAI([{ role: 'system', content: prompt }], { json: true });
 
-      let newQuestions = [];
+      let newQuestions: any[] = [];
       try {
-        const parsed = JSON.parse(aiResponse);
+        const parsed = extractJson<any>(aiResponse);
         newQuestions = Array.isArray(parsed) ? parsed : (parsed.questions || []);
       } catch (e) {
         console.error('JSON Parse Error for Admin MCQ:', aiResponse);
-        throw new Error('Failed to parse AI generated questions');
+        return res.status(502).json({ error: 'Failed to parse AI generated questions. Please try again.' });
       }
 
       const savedQuestions = await Promise.all(newQuestions.map(async (q: any) => {
+        if (!q?.question || !Array.isArray(q.options) || q.options.length < 2 || !q.correctAnswer) {
+          return null;
+        }
         try {
           return await McqBank.create({
-            skill,
-            difficulty,
+            skill: normalizedSkill,
+            difficulty: difficulty || 'medium',
             question: q.question,
             options: q.options,
             correctAnswer: q.correctAnswer,
             explanation: q.explanation || '',
             source: 'ai'
           });
-        } catch (err) {
+        } catch {
           return null;
         }
       }));
 
-      res.status(201).json(savedQuestions.filter(q => q !== null));
+      const valid = savedQuestions.filter(q => q !== null);
+      if (valid.length === 0) {
+        return res.status(502).json({ error: 'AI did not return valid MCQ items. Please retry.' });
+      }
+
+      res.status(201).json(valid);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -1184,19 +1461,21 @@ Keep answers professional, data-driven, and focused on business growth.`;
     const { type, context } = req.body;
     try {
       const prompt = SYSTEM_PROMPTS.PERSONA_GEN
-        .replace('{type}', type)
+        .replace('{type}', type || 'CAREER')
         .replace('{context}', context || 'General consultation');
 
-      const aiResponse = await callAI([
-        { role: 'system', content: prompt }
-      ], { json: true });
+      const aiResponse = await callAI([{ role: 'system', content: prompt }], { json: true });
 
-      let personaData;
+      let personaData: any;
       try {
-        personaData = JSON.parse(aiResponse);
+        personaData = extractJson<any>(aiResponse);
       } catch (e) {
         console.error('JSON Parse Error for persona:', aiResponse);
-        throw new Error('Failed to parse AI generated persona');
+        return res.status(502).json({ error: 'Failed to parse AI generated persona. Please try again.' });
+      }
+
+      if (!personaData?.name || !personaData?.backstory) {
+        return res.status(502).json({ error: 'AI returned incomplete persona data. Please retry.' });
       }
       
       // Get max variantIndex for this type
@@ -1208,8 +1487,8 @@ Keep answers professional, data-driven, and focused on business growth.`;
         variantIndex: nextIndex,
         name: personaData.name,
         backstory: personaData.backstory,
-        communicationStyle: personaData.communicationStyle,
-        curveball: personaData.curveball,
+        communicationStyle: personaData.communicationStyle || 'Conversational',
+        curveball: personaData.curveball || 'Asks for guaranteed outcome.',
         source: 'ai'
       });
 

@@ -69,30 +69,32 @@ export default function CandidatesList() {
       'Primary System', 
       'Exp (Years)', 
       'Status', 
-      'Mock Score (%)', 
+      'Behavioral Mock Avg (%)', 
       'MCQ Score (%)', 
       'Final Tier',
       'Added By',
-      'Min Rate (Fixed)',
-      'Variable (Per Minute)',
-      'System Share (%)'
+      'Suggested Rate (Per Min)',
+      'Projected Monthly Low',
+      'Projected Monthly Mid',
+      'Projected Monthly High'
     ];
 
     // Build Rows
     const rows = candidates.map((c: any) => [
-      `"${c.name}"`,
-      c.phone,
+      `"${String(c.name || '').replace(/"/g, '""')}"`,
+      c.phone || '',
       c.email || 'N/A',
       c.primarySkill || (c.skills?.[0] || 'N/A'),
-      c.yearsExperience,
-      c.status,
-      c.mockScore || 0,
-      c.mcqScore || 0,
-      c.finalTier || 'Senior',
+      c.yearsExperience ?? 0,
+      c.status || '',
+      Number(c.mockScore || 0).toFixed(1),
+      Number(c.mcqScore || 0).toFixed(1),
+      c.finalTier || c.earningCard?.tier || 'Pending',
       c.createdByName || 'Admin',
-      c.earningCard?.fixedRate || 0,
-      c.earningCard?.variableRate || 0,
-      c.earningCard?.systemShare || 0
+      c.earningCard?.suggestedRatePerMin ?? 0,
+      c.earningCard?.projectedMonthlyEarnings?.low ?? 0,
+      c.earningCard?.projectedMonthlyEarnings?.mid ?? 0,
+      c.earningCard?.projectedMonthlyEarnings?.high ?? 0
     ]);
 
     // Combine
@@ -154,7 +156,7 @@ export default function CandidatesList() {
           <TableBody>
             {loading ? (
               <TableRow>
-                <TableCell colSpan={5} className="h-64 text-center">
+                <TableCell colSpan={6} className="h-64 text-center">
                   <div className="flex flex-col items-center gap-3">
                     <div className="w-6 h-6 border-2 border-astro-gold border-t-transparent rounded-full animate-spin" />
                     <p className="text-astro-navy/40 italic font-serif text-lg">Synchronizing records...</p>
@@ -163,7 +165,7 @@ export default function CandidatesList() {
               </TableRow>
             ) : filteredCandidates.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={5} className="h-64 text-center">
+                <TableCell colSpan={6} className="h-64 text-center">
                   <div className="max-w-xs mx-auto space-y-2 opacity-40">
                     <Search className="w-10 h-10 mx-auto text-astro-navy/20" />
                     <p className="italic font-serif text-lg">No matches found for "{search}".</p>

@@ -27,13 +27,14 @@ export default function PersonasList() {
     type: 'career_seeker',
     context: ''
   });
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const fetchPersonas = async () => {
     try {
       const { data } = await api.get('/personas');
       setPersonas(Array.isArray(data) ? data : []);
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.response?.data?.error || 'Failed to load personas.' });
       setPersonas([]);
     } finally {
       setLoading(false);
@@ -47,13 +48,15 @@ export default function PersonasList() {
   const handleAiGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
     setGenerating(true);
+    setFeedback(null);
     try {
       await api.post('/admin/personas/generate', aiConfig);
       setIsAiModalOpen(false);
       setAiConfig({ type: 'career_seeker', context: '' });
+      setFeedback({ type: 'success', text: 'New persona generated and saved.' });
       fetchPersonas();
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.response?.data?.error || 'Failed to generate persona. Please try again.' });
     } finally {
       setGenerating(false);
     }
@@ -77,6 +80,16 @@ export default function PersonasList() {
 
   return (
     <div className="space-y-8">
+      {feedback && (
+        <div className={cn(
+          "px-5 py-3 rounded-2xl border text-sm font-semibold",
+          feedback.type === 'success'
+            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+            : "bg-rose-50 text-rose-700 border-rose-200"
+        )}>
+          {feedback.text}
+        </div>
+      )}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 bg-white p-6 rounded-2xl border border-astro-gold/20 shadow-sm overflow-hidden relative">
         <div className="absolute right-0 top-0 w-32 h-32 bg-astro-gold opacity-[0.03] rounded-full blur-3xl -mr-16 -mt-16" />
         <div className="relative flex-1 max-w-xl">

@@ -86,11 +86,13 @@ export default function Settings({ user }: { user: any }) {
                 </div>
                 <Input 
                   type="number" 
+                  min={0}
+                  max={100}
                   value={settings.commissionRate}
                   disabled={!isSuperAdmin}
                   onChange={(e) => {
                     const val = parseInt(e.target.value);
-                    setSettings({ ...settings, commissionRate: isNaN(val) ? 0 : val });
+                    setSettings({ ...settings, commissionRate: isNaN(val) ? 0 : Math.min(100, Math.max(0, val)) });
                   }}
                   className="h-12 bg-astro-cream/30 border-astro-gold/10 rounded-xl focus:ring-astro-gold"
                 />
@@ -104,11 +106,13 @@ export default function Settings({ user }: { user: any }) {
                 </div>
                 <Input 
                   type="number" 
+                  min={0}
+                  max={100}
                   value={settings.passScoreMcq}
                   disabled={!isSuperAdmin}
                   onChange={(e) => {
                     const val = parseInt(e.target.value);
-                    setSettings({ ...settings, passScoreMcq: isNaN(val) ? 0 : val });
+                    setSettings({ ...settings, passScoreMcq: isNaN(val) ? 0 : Math.min(100, Math.max(0, val)) });
                   }}
                   className="h-12 bg-astro-cream/30 border-astro-gold/10 rounded-xl focus:ring-astro-gold"
                 />

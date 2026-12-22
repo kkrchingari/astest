@@ -38,6 +38,8 @@ const CandidateSchema = new mongoose.Schema({
     growthPath: String,
     pitch: String
   },
+  offerAccepted: { type: Boolean, default: false },
+  offerAcceptedAt: { type: Date },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   createdByName: { type: String },
 }, { timestamps: true });

@@ -26,13 +26,18 @@ export default function Analytics() {
     { role: 'assistant', content: 'I am your Astrolive AI Analyst. I have deep knowledge of all practitioner metrics and performance data. Ask me anything about score distributions, top performers, or ways to increase revenue.' }
   ]);
   const [chatLoading, setChatLoading] = useState(false);
+  const [error, setError] = useState('');
 
   const fetchRankings = async () => {
+    setError('');
     try {
       const { data } = await api.get('/candidates?status=completed');
-      setRankings(Array.isArray(data) ? data : []);
-    } catch (err) {
+      const list = Array.isArray(data) ? data : [];
+      list.sort((a: any, b: any) => Number(b.mcqScore || 0) - Number(a.mcqScore || 0));
+      setRankings(list);
+    } catch (err: any) {
       console.error(err);
+      setError(err?.response?.data?.error || 'Failed to load rankings data.');
       setRankings([]);
     } finally {
       setLoading(false);
@@ -61,8 +66,8 @@ export default function Analytics() {
 
   const chartData = rankings.slice(0, 10).map((r: any) => ({
     name: r.name,
-    mockScore: r.mockScore,
-    mcqScore: r.mcqScore,
+    mockScore: Number(r.mockScore || 0),
+    mcqScore: Number(r.mcqScore || 0),
   }));
 
   const handleExport = () => {
@@ -76,30 +81,30 @@ export default function Analytics() {
       'Primary System', 
       'Exp (Years)', 
       'Status', 
-      'Mock Score (%)', 
       'MCQ Score (%)', 
-      'Global Score (/100)',
+      'Behavioral Mock Avg (%)', 
       'Final Tier',
-      'Min Rate (Fixed)',
-      'Variable (Per Minute)',
-      'System Share (%)'
+      'Suggested Rate (Per Min)',
+      'Projected Monthly Low',
+      'Projected Monthly Mid',
+      'Projected Monthly High'
     ];
 
     // Build Rows
     const rows = rankings.map((r: any) => [
-      r.name,
-      r.phone,
+      `"${String(r.name || '').replace(/"/g, '""')}"`,
+      r.phone || '',
       r.email || 'N/A',
-      r.primarySkill,
-      r.yearsExperience,
-      r.status,
-      r.mockScore || 0,
-      r.mcqScore || 0,
-      Math.floor(((r.mockScore || 0) + (r.mcqScore || 0)) / 2),
-      r.finalTier || 'Senior',
-      r.earningCard?.fixedRate || 0,
-      r.earningCard?.variableRate || 0,
-      r.earningCard?.systemShare || 0
+      r.primarySkill || 'N/A',
+      r.yearsExperience ?? 0,
+      r.status || '',
+      Number(r.mcqScore || 0).toFixed(1),
+      Number(r.mockScore || 0).toFixed(1),
+      r.finalTier || r.earningCard?.tier || 'Pending',
+      r.earningCard?.suggestedRatePerMin ?? 0,
+      r.earningCard?.projectedMonthlyEarnings?.low ?? 0,
+      r.earningCard?.projectedMonthlyEarnings?.mid ?? 0,
+      r.earningCard?.projectedMonthlyEarnings?.high ?? 0
     ]);
 
     // Combine
@@ -118,6 +123,11 @@ export default function Analytics() {
 
   return (
     <div className="space-y-8">
+      {error && (
+        <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl text-sm font-semibold text-rose-700">
+          {error}
+        </div>
+      )}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         <div className="p-6 border border-astro-gold/20 shadow-sm bg-gradient-to-br from-[#9f7aea] to-[#805ad5] text-white rounded-2xl relative overflow-hidden group">
           <div className="absolute -right-4 -bottom-4 opacity-10 group-hover:scale-110 transition-transform duration-500">
@@ -131,13 +141,13 @@ export default function Analytics() {
         <div className="p-6 border border-astro-gold/20 shadow-sm bg-white rounded-2xl flex flex-col justify-between">
           <div>
              <Award className="w-8 h-8 text-[#9f7aea] mb-4" />
-             <h3 className="text-[10px] font-bold uppercase tracking-[0.2em] text-astro-navy/40">Mean Precision (Mock)</h3>
+             <h3 className="text-[10px] font-bold uppercase tracking-[0.2em] text-astro-navy/40">Mean Score (MCQ)</h3>
           </div>
           <div>
             <p className="text-5xl font-sans mt-2 text-astro-navy font-bold">
-              {rankings.length > 0 ? (rankings.reduce((sum: number, r: any) => sum + (r.mockScore || 0), 0) / rankings.length).toFixed(1) : 0}%
+              {rankings.length > 0 ? (rankings.reduce((sum: number, r: any) => sum + Number(r.mcqScore || 0), 0) / rankings.length).toFixed(1) : '0.0'}%
             </p>
-            <p className="text-[9px] uppercase tracking-widest text-astro-navy/40 mt-1">Global average across simulations</p>
+            <p className="text-[9px] uppercase tracking-widest text-astro-navy/40 mt-1">Primary qualification score</p>
           </div>
         </div>
         <div className="border border-astro-gold/20 shadow-sm bg-white rounded-2xl flex flex-col pt-6 px-6">
@@ -147,7 +157,7 @@ export default function Analytics() {
           <div className="flex-1 min-h-[100px] -mx-2">
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={chartData}>
-                <Line type="monotone" dataKey="mockScore" stroke="#9f7aea" strokeWidth={3} dot={false} />
+                <Line type="monotone" dataKey="mcqScore" stroke="#9f7aea" strokeWidth={3} dot={false} />
               </LineChart>
             </ResponsiveContainer>
           </div>
@@ -227,7 +237,10 @@ export default function Analytics() {
                         </span>
                       </TableCell>
                       <TableCell className="py-5 px-6">
-                        <span className="font-mono text-sm font-bold text-astro-navy bg-emerald-50 px-2 py-1 rounded border border-emerald-100 text-emerald-700">{Math.floor(((r.mockScore || 0) + (r.mcqScore || 0))/2)}/100</span>
+                        <div className="flex flex-col gap-0.5">
+                          <span className="font-mono text-sm font-bold bg-emerald-50 px-2 py-0.5 rounded border border-emerald-100 text-emerald-700 w-fit">{Math.round(Number(r.mcqScore || 0))}/100 MCQ</span>
+                          <span className="text-[10px] text-astro-navy/40 font-medium">Behavior: {Math.round(Number(r.mockScore || 0))}%</span>
+                        </div>
                       </TableCell>
                       <TableCell className="py-5 px-6 text-right">
                         <Button 

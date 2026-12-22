@@ -36,9 +36,23 @@ import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
 
+const SKILLS = [
+  { value: 'vedic', label: 'Vedic Astrology' },
+  { value: 'tarot', label: 'Tarot Reading' },
+  { value: 'palmistry', label: 'Palmistry' },
+  { value: 'numerology', label: 'Numerology' },
+  { value: 'vastu', label: 'Vastu Shastra' },
+  { value: 'kp', label: 'KP Astrology' },
+  { value: 'lal_kitab', label: 'Lal Kitab' },
+  { value: 'western', label: 'Western Astrology' }
+];
+
 export default function McqManagement() {
   const [questions, setQuestions] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [skillFilter, setSkillFilter] = useState('all');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isAiModalOpen, setIsAiModalOpen] = useState(false);
   const [aiConfig, setAiConfig] = useState({
@@ -77,12 +91,14 @@ export default function McqManagement() {
   const handleAiGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
     setGenerating(true);
+    setFeedback(null);
     try {
-      await api.post('/admin/mcq-bank/generate-ai', aiConfig);
+      const { data } = await api.post('/admin/mcq-bank/generate-ai', aiConfig);
       setIsAiModalOpen(false);
+      setFeedback({ type: 'success', text: `Generated ${data?.inserted ?? aiConfig.count} ${aiConfig.skill} questions.` });
       fetchQuestions();
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.response?.data?.error || 'AI question generation failed.' });
     } finally {
       setGenerating(false);
     }
@@ -91,6 +107,7 @@ export default function McqManagement() {
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setFeedback(null);
     try {
       await api.post('/admin/mcq-bank', newQuestion);
       setIsAddModalOpen(false);
@@ -102,33 +119,61 @@ export default function McqManagement() {
         correctAnswer: '',
         explanation: ''
       });
+      setFeedback({ type: 'success', text: 'Question added to the bank.' });
       fetchQuestions();
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.response?.data?.error || 'Failed to add question.' });
     } finally {
       setSaving(false);
     }
   };
 
   const deleteQuestion = async (id: string) => {
-    if (!confirm('Are you sure you want to remove this question from the bank?')) return;
+    setFeedback(null);
     try {
       await api.delete(`/admin/mcq-bank/${id}`);
+      setConfirmDeleteId(null);
+      setFeedback({ type: 'success', text: 'Question removed from the bank.' });
       fetchQuestions();
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.response?.data?.error || 'Failed to delete question.' });
     }
   };
 
+  const filteredQuestions = skillFilter === 'all'
+    ? questions
+    : questions.filter((q: any) => String(q.skill || '').toLowerCase().replace(/-/g, '_') === skillFilter);
+
   return (
     <div className="space-y-8">
+       {feedback && (
+         <div className={cn(
+           "px-5 py-3 rounded-2xl border text-sm font-semibold",
+           feedback.type === 'success'
+             ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+             : "bg-rose-50 text-rose-700 border-rose-200"
+         )}>
+           {feedback.text}
+         </div>
+       )}
        <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 bg-white p-6 rounded-2xl border border-astro-gold/20 shadow-sm overflow-hidden relative">
         <div className="absolute left-0 top-0 w-32 h-32 bg-astro-gold opacity-[0.03] rounded-full blur-3xl -ml-16 -mt-16" />
         <div className="flex-1">
            <h3 className="text-[10px] font-bold tracking-[0.3em] text-astro-gold uppercase mb-1">Knowledge Repository</h3>
            <p className="text-astro-navy/60 text-xs italic font-serif">Manage the sacred assessment criteria for all practitioners.</p>
         </div>
-        <div className="flex gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <Select value={skillFilter} onValueChange={setSkillFilter}>
+            <SelectTrigger className="w-[170px] h-12 bg-astro-cream/30 border-astro-gold/20 rounded-xl text-xs font-bold">
+              <SelectValue placeholder="Filter by skill" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All Systems</SelectItem>
+              {SKILLS.map(s => (
+                <SelectItem key={s.value} value={s.value}>{s.label}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
           <Dialog open={isAiModalOpen} onOpenChange={setIsAiModalOpen}>
             <DialogTrigger render={
               <Button variant="outline" className="border-astro-gold/30 text-astro-navy hover:bg-astro-cream rounded-xl px-6 h-12 font-bold uppercase tracking-[0.14em] gap-2">
@@ -151,10 +196,9 @@ export default function McqManagement() {
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="vedic">Vedic Astrology</SelectItem>
-                      <SelectItem value="tarot">Tarot Reading</SelectItem>
-                      <SelectItem value="numerology">Numerology</SelectItem>
-                      <SelectItem value="kp">KP Astrology</SelectItem>
+                      {SKILLS.map(s => (
+                        <SelectItem key={s.value} value={s.value}>{s.label}</SelectItem>
+                      ))}
                     </SelectContent>
                   </Select>
                 </div>
@@ -220,10 +264,9 @@ export default function McqManagement() {
                             <SelectValue />
                          </SelectTrigger>
                          <SelectContent className="rounded-xl border-astro-gold/10">
-                            <SelectItem value="vedic">Vedic Astrology</SelectItem>
-                            <SelectItem value="kp">KP Astrology</SelectItem>
-                            <SelectItem value="western">Western Astrology</SelectItem>
-                            <SelectItem value="lal-kitab">Lal Kitab</SelectItem>
+                            {SKILLS.map(s => (
+                              <SelectItem key={s.value} value={s.value}>{s.label}</SelectItem>
+                            ))}
                          </SelectContent>
                       </Select>
                    </div>
@@ -320,12 +363,12 @@ export default function McqManagement() {
                     </div>
                   </TableCell>
                </TableRow>
-            ) : !Array.isArray(questions) || questions.length === 0 ? (
+            ) : !Array.isArray(filteredQuestions) || filteredQuestions.length === 0 ? (
                <TableRow>
                   <TableCell colSpan={5} className="h-96 text-center opacity-30 italic font-serif text-2xl">Repository is void.</TableCell>
                </TableRow>
             ) : (
-               questions.map((q: any) => (
+               filteredQuestions.map((q: any) => (
                  <TableRow key={q._id} className="hover:bg-astro-cream/30 transition-colors group border-b border-astro-gold/5">
                     <TableCell className="py-6 px-8 max-w-xl">
                        <p className="font-serif italic text-astro-navy leading-relaxed text-lg">"{q.question}"</p>
@@ -343,14 +386,35 @@ export default function McqManagement() {
                        <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-astro-navy/30">{q.source}</span>
                     </TableCell>
                     <TableCell className="py-6 px-8 text-right">
-                       <Button 
-                        variant="ghost" 
-                        size="icon"
-                        onClick={() => deleteQuestion(q._id)}
-                        className="text-astro-navy/20 hover:text-rose-600 hover:bg-rose-50 transition-all rounded-xl h-10 w-10"
-                       >
-                          <Trash2 className="w-5 h-5" />
-                       </Button>
+                       {confirmDeleteId === q._id ? (
+                         <div className="inline-flex items-center gap-1.5">
+                           <Button
+                             size="sm"
+                             variant="destructive"
+                             className="h-8 text-[10px] font-bold uppercase"
+                             onClick={() => deleteQuestion(q._id)}
+                           >
+                             Confirm
+                           </Button>
+                           <Button
+                             size="sm"
+                             variant="ghost"
+                             className="h-8 text-[10px]"
+                             onClick={() => setConfirmDeleteId(null)}
+                           >
+                             Cancel
+                           </Button>
+                         </div>
+                       ) : (
+                         <Button 
+                          variant="ghost" 
+                          size="icon"
+                          onClick={() => setConfirmDeleteId(q._id)}
+                          className="text-astro-navy/20 hover:text-rose-600 hover:bg-rose-50 transition-all rounded-xl h-10 w-10"
+                         >
+                            <Trash2 className="w-5 h-5" />
+                         </Button>
+                       )}
                     </TableCell>
                  </TableRow>
                ))

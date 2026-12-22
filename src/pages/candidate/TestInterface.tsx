@@ -134,6 +134,11 @@ export default function TestInterface({ user }: { user: any }) {
   const [testError, setTestError] = useState('');
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [candidate, setCandidate] = useState<any>(null);
+  const [mcqError, setMcqError] = useState('');
+  const [mcqSubmitting, setMcqSubmitting] = useState(false);
+  const [mockError, setMockError] = useState('');
+  const [aiGreetingError, setAiGreetingError] = useState('');
+  const [finishingTest, setFinishingTest] = useState(false);
   
   const [redirectCountdown, setRedirectCountdown] = useState(5);
   
@@ -160,7 +165,7 @@ export default function TestInterface({ user }: { user: any }) {
       try {
         const [testRes, candidateRes] = await Promise.all([
           api.get('/tests/active'),
-          api.get('/candidate/me').catch(() => ({ data: null }))
+          api.get('/candidates/me').catch(() => ({ data: null }))
         ]);
 
         if (testRes.data) {
@@ -168,14 +173,27 @@ export default function TestInterface({ user }: { user: any }) {
           setTest(data);
           
           if (data.isActive && data.status !== 'completed') {
+            const doneMcq = Boolean(data.completedStages?.mcq);
+            const doneMock = Boolean(data.completedStages?.mock);
+
             if (data.testType === 'mcq') {
-              setCurrentStage('mcq');
-            } else if (data.testType === 'both' && data.order === 'mcq_first') {
-              setCurrentStage('mcq');
-            } else {
-              setCurrentStage('mock');
+              setCurrentStage(doneMcq ? 'complete' : 'mcq');
+            } else if (data.testType === 'mock_consult') {
+              setCurrentStage(doneMock ? 'complete' : 'mock');
+            } else if (data.testType === 'both') {
+              if (doneMcq && doneMock) {
+                await api.post(`/tests/${data._id}/complete`).catch(() => {});
+                navigate('/test-complete');
+                return;
+              } else if (doneMcq) {
+                setCurrentStage('mock');
+              } else if (doneMock) {
+                setCurrentStage('mcq');
+              } else {
+                setCurrentStage(data.order === 'mcq_first' ? 'mcq' : 'mock');
+              }
             }
-            await api.post(`/tests/${data._id}/start`, { fingerprint: navigator.userAgent });
+            await api.post(`/tests/${data._id}/start`, { fingerprint: navigator.userAgent }).catch(() => {});
           } else {
             setCurrentStage('complete'); 
           }
@@ -187,28 +205,31 @@ export default function TestInterface({ user }: { user: any }) {
           setCandidate(candidateRes.data);
         }
       } catch (err: any) {
-        setTestError("Error loading audition data.");
+        setTestError(err?.response?.data?.error || "Error loading audition data.");
       }
     };
     fetchData();
-  }, []);
+  }, [navigate]);
+
+  const loadMcqQuestions = async () => {
+    if (!test?._id) return;
+    setMcqLoading(true);
+    setMcqError('');
+    try {
+      const { data } = await api.post('/mcq/generate', { testId: test._id });
+      setMcqSessionId(data.sessionId);
+      setMcqQuestions(data.questions || []);
+      setMcqTimer(Math.max(1, (data.questions?.length || 1)) * 60);
+    } catch (err: any) {
+      setMcqError(err?.response?.data?.error || 'Failed to load MCQ questions. Please retry.');
+    } finally {
+      setMcqLoading(false);
+    }
+  };
 
   useEffect(() => {
-    if (currentStage === 'mcq' && test?._id && mcqQuestions.length === 0) {
-       const initMcq = async () => {
-         setMcqLoading(true);
-         try {
-           const { data } = await api.post('/mcq/generate', { testId: test._id });
-           setMcqSessionId(data.sessionId);
-           setMcqQuestions(data.questions);
-           setMcqTimer(data.questions.length * 60);
-         } catch (err) {
-           console.error(err);
-         } finally {
-           setMcqLoading(false);
-         }
-       };
-       initMcq();
+    if (currentStage === 'mcq' && test?._id && mcqQuestions.length === 0 && !mcqError) {
+       loadMcqQuestions();
 
        const handleBlur = () => setCheatingSignals(prev => ({ ...prev, tabBlurs: prev.tabBlurs + 1 }));
        const handlePaste = (e: any) => { e.preventDefault(); setCheatingSignals(prev => ({ ...prev, pasteEvents: prev.pasteEvents + 1 })); };
@@ -219,13 +240,13 @@ export default function TestInterface({ user }: { user: any }) {
   }, [currentStage, test?._id, mcqQuestions.length]);
 
   useEffect(() => {
-    if (currentStage === 'mcq' && mcqQuestions.length > 0 && mcqTimer > 0) {
+    if (currentStage === 'mcq' && mcqQuestions.length > 0 && mcqTimer > 0 && !mcqSubmitting) {
       const timer = setInterval(() => setMcqTimer(t => t - 1), 1000);
       return () => clearInterval(timer);
-    } else if (mcqTimer === 0 && currentStage === 'mcq') {
+    } else if (mcqTimer === 0 && currentStage === 'mcq' && mcqQuestions.length > 0 && !mcqSubmitting) {
       handleSubmitTest();
     }
-  }, [currentStage, mcqQuestions.length, mcqTimer]);
+  }, [currentStage, mcqQuestions.length, mcqTimer, mcqSubmitting]);
 
   useEffect(() => {
     if (currentStage === 'mcq' && mcqQuestions[mcqIndex]) {
@@ -275,7 +296,10 @@ export default function TestInterface({ user }: { user: any }) {
   };
 
   const handleSubmitTest = async () => {
+    if (mcqSubmitting || !mcqSessionId || mcqQuestions.length === 0) return;
+    setMcqSubmitting(true);
     setMcqLoading(true);
+    setMcqError('');
     try {
       const formattedResponses = mcqQuestions.map(q => ({
         qId: q.id,
@@ -289,21 +313,32 @@ export default function TestInterface({ user }: { user: any }) {
         cheatingSignals
       });
       
-      if (test.testType === 'both' && test.order === 'mcq_first') {
+      if (test.testType === 'both' && test.order === 'mcq_first' && !test.completedStages?.mock) {
         setCurrentStage('mock');
       } else {
-        finishTest();
+        await finishTest();
       }
-    } catch (err) {
-      console.error(err);
+    } catch (err: any) {
+      setMcqError(err?.response?.data?.error || 'Failed to submit test. Please try again.');
     } finally {
       setMcqLoading(false);
+      setMcqSubmitting(false);
     }
   };
 
   const finishTest = async () => {
-    await api.post(`/tests/${test._id}/complete`);
-    navigate('/test-complete');
+    if (finishingTest || !test?._id) return;
+    setFinishingTest(true);
+    try {
+      await api.post(`/tests/${test._id}/complete`);
+      navigate('/test-complete');
+    } catch (err: any) {
+      const msg = err?.response?.data?.error || 'Failed to finalize your test submission. Please retry.';
+      setMcqError(msg);
+      setMockError(msg);
+    } finally {
+      setFinishingTest(false);
+    }
   };
 
   // Mock stage timer logic
@@ -316,12 +351,26 @@ export default function TestInterface({ user }: { user: any }) {
     }
   }, [currentStage, sessionActive, timeLeft]);
 
+  // Auto-scroll mock consultation chat to latest message
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [messages, isTyping]);
+
   const startSession = async () => {
     setChartLoading(true);
-    const persona = test.config.personas[personaIndex];
+    setMockError('');
+    setAiGreetingError('');
+    const persona = test?.config?.personas?.[personaIndex];
+    if (!persona) {
+      setMockError('No client persona configured for this consultation stage.');
+      setChartLoading(false);
+      return;
+    }
     try {
       const { data: chartData } = await api.post('/chart/compute', { 
-        dob: persona.dob || new Date(), 
+        dob: persona.dob, 
         tob: persona.tob || '12:00', 
         pob: persona.pob || 'Mumbai',
         system: user.primarySkill 
@@ -335,24 +384,55 @@ export default function TestInterface({ user }: { user: any }) {
       });
 
       setPersonaSession(sessionData);
-      setMessages(sessionData.transcript);
+      setMessages(Array.isArray(sessionData.transcript) ? sessionData.transcript : []);
+      if (sessionData.aiError) {
+        setAiGreetingError(sessionData.aiError);
+      }
       setSessionActive(true);
-    } catch (err) { console.error(err); } finally { setChartLoading(false); }
+    } catch (err: any) {
+      setMockError(err?.response?.data?.error || 'Could not start the consultation session. Please retry.');
+    } finally {
+      setChartLoading(false);
+    }
   };
 
   const handleSend = async () => {
-    if (!input.trim() || isTyping) return;
-    const newMessages = [...messages, { role: 'astrologer', message: input }];
-    setMessages(newMessages);
+    const trimmed = input.trim();
+    if (!trimmed || isTyping || !personaSession?._id) return;
+    setMockError('');
+    setAiGreetingError('');
+    const previousMessages = messages;
+    setMessages([...messages, { role: 'astrologer', message: trimmed }]);
     setInput('');
     setIsTyping(true);
     try {
-      await api.post('/persona/message', { sessionId: personaSession._id, message: input });
-    } catch (err) { console.error(err); setIsTyping(false); }
+      const { data } = await api.post('/persona/message', {
+        sessionId: personaSession._id,
+        message: trimmed
+      });
+      if (Array.isArray(data.transcript)) {
+        setMessages(data.transcript);
+      } else if (data.reply) {
+        setMessages(prev => [...prev, { role: 'persona', message: data.reply }]);
+      }
+    } catch (err: any) {
+      const errData = err?.response?.data;
+      if (Array.isArray(errData?.transcript)) {
+        setMessages(errData.transcript);
+      } else {
+        setMessages(previousMessages);
+        setInput(trimmed);
+      }
+      setMockError(errData?.error || 'The client could not reply right now. Please try sending again.');
+    } finally {
+      setIsTyping(false);
+    }
   };
 
   const handleEndSession = async () => {
     setSessionActive(false);
+    setMockError('');
+    setAiGreetingError('');
     if (personaIndex < (test.config.personas.length - 1)) {
       setPersonaIndex(personaIndex + 1);
       setPersonaSession(null);
@@ -360,27 +440,13 @@ export default function TestInterface({ user }: { user: any }) {
       setChart(null);
       setTimeLeft(300);
     } else {
-      if (test.testType === 'both' && test.order === 'mock_first') {
+      if (test.testType === 'both' && test.order === 'mock_first' && !test.completedStages?.mcq) {
         setCurrentStage('mcq');
-      } else { finishTest(); }
+      } else {
+        await finishTest();
+      }
     }
   };
-
-  useEffect(() => {
-    let interval: any;
-    if (currentStage === 'mock' && sessionActive && personaSession) {
-      interval = setInterval(async () => {
-        try {
-          const { data } = await api.get(`/persona/messages?sessionId=${personaSession._id}`);
-          if (data.length > messages.length) {
-            setMessages(data);
-            if (data[data.length - 1].role === 'persona') setIsTyping(false);
-          }
-        } catch (err) { console.error(err); }
-      }, 1500);
-    }
-    return () => clearInterval(interval);
-  }, [currentStage, sessionActive, personaSession, messages.length]);
 
   const testName = useMemo(() => {
     if (!test) return "Assessment";
@@ -469,9 +535,7 @@ export default function TestInterface({ user }: { user: any }) {
 
               if (isMobile) {
                 return (
-                  <SheetClose key={i} asChild>
-                    {button}
-                  </SheetClose>
+                  <SheetClose key={i} render={button} />
                 );
               }
 
@@ -499,10 +563,11 @@ export default function TestInterface({ user }: { user: any }) {
 
         <div className="p-5 border-t border-slate-100 bg-slate-50/50">
           <Button 
-            className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold h-11 shadow-lg shadow-indigo-100"
+            className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold h-11 shadow-lg shadow-indigo-100 disabled:opacity-50"
             onClick={handleSubmitTest}
+            disabled={mcqSubmitting || mcqLoading || mcqQuestions.length === 0}
           >
-            {t('submit_test')}
+            {mcqSubmitting ? 'Submitting...' : t('submit_test')}
           </Button>
         </div>
       </div>
@@ -556,13 +621,15 @@ export default function TestInterface({ user }: { user: any }) {
 
           {/* MOBILE DRAWER TRIGGER */}
           <Sheet>
-            <SheetTrigger asChild>
-              <Button 
-                variant="outline" 
-                className="md:hidden fixed right-4 bottom-24 z-40 bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xl rounded-full w-14 h-14 p-0 flex items-center justify-center border-none"
-              >
-                <LayoutGrid className="w-7 h-7" />
-              </Button>
+            <SheetTrigger
+              render={
+                <Button 
+                  variant="outline" 
+                  className="md:hidden fixed right-4 bottom-24 z-40 bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xl rounded-full w-14 h-14 p-0 flex items-center justify-center border-none"
+                />
+              }
+            >
+              <LayoutGrid className="w-7 h-7" />
             </SheetTrigger>
             <SheetContent side="right" className="w-[300px] p-0 border-l border-slate-200">
               <SheetHeader className="p-5 border-b border-slate-100 bg-slate-50 shadow-sm">
@@ -575,13 +642,29 @@ export default function TestInterface({ user }: { user: any }) {
           {/* MAIN CONTENT */}
           <main className="flex-1 flex flex-col min-w-0 bg-[#F8F9FA] overflow-hidden">
             <div className="flex-1 overflow-y-auto p-4 md:p-10 scroll-smooth">
+              {mcqError && (
+                <div className="max-w-3xl mx-auto mb-6 p-4 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between gap-4 text-rose-700">
+                  <div className="flex items-center gap-2 text-sm font-medium">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{mcqError}</span>
+                  </div>
+                  <Button variant="outline" size="sm" onClick={loadMcqQuestions} disabled={mcqLoading} className="border-rose-200 text-rose-700 hover:bg-rose-100 shrink-0">
+                    Retry
+                  </Button>
+                </div>
+              )}
               {mcqLoading ? (
                 <div className="h-full flex flex-col items-center justify-center gap-4 text-indigo-600">
                   <Loader2 className="w-12 h-12 animate-spin" />
                   <p className="font-medium animate-pulse">{t('loading_questions')}</p>
                 </div>
+              ) : mcqQuestions.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center gap-4 text-slate-500">
+                  <p className="text-sm font-medium">No questions available right now.</p>
+                  <Button onClick={loadMcqQuestions} className="bg-indigo-600 text-white">Load Questions</Button>
+                </div>
               ) : (
-                <div className="max-w-3xl mx-auto w-full space-y-4 md:space-y-8 pb-32">
+                <div className="max-w-3xl mx-auto w-full space-y-4 md:space-y-8 pb-24 md:pb-8">
                   <div className="flex justify-between items-center border-b border-slate-200 pb-3 md:pb-5">
                     <div>
                       <h2 className="text-lg md:text-xl font-bold text-slate-900">{t('question')} {mcqIndex + 1}</h2>
@@ -631,7 +714,7 @@ export default function TestInterface({ user }: { user: any }) {
             </div>
 
             {/* FOOTER */}
-            <footer className="fixed bottom-0 left-0 right-0 h-20 bg-white border-t border-slate-200 px-4 md:px-6 flex items-center justify-between z-30 shadow-[0_-4px_12px_rgba(0,0,0,0.03)]">
+            <footer className="fixed bottom-0 left-0 right-0 md:static h-20 bg-white border-t border-slate-200 px-4 md:px-6 flex items-center justify-between z-30 shadow-[0_-4px_12px_rgba(0,0,0,0.03)] shrink-0">
                <div className="flex items-center gap-2 md:gap-3">
                  <Button variant="outline" className="h-10 md:h-11 px-3 md:px-4 text-[11px] md:text-sm font-bold border-slate-200 rounded-lg md:rounded-xl" onClick={handlePrev} disabled={mcqIndex === 0}>
                    <ChevronLeft className="w-4 h-4 md:mr-2" /> 
@@ -659,7 +742,12 @@ export default function TestInterface({ user }: { user: any }) {
     );
   }
 
-  // MOCK CONSULTATION FALLBACK (Restoring existing core logic for stage transition)
+  // MOCK CONSULTATION STAGE
+  const activePersona = test.config?.personas?.[personaIndex] || {};
+  const formattedDob = activePersona.dob
+    ? new Date(activePersona.dob).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
+    : 'Not specified';
+
   return (
     <div className="h-[100dvh] bg-slate-50 flex flex-col md:flex-row overflow-hidden">
         <aside className="w-full md:w-80 shrink-0 bg-[#0f172a] border-r border-white/10 p-6 flex flex-col gap-6 text-white overflow-y-auto">
@@ -667,33 +755,57 @@ export default function TestInterface({ user }: { user: any }) {
             <Stars className="w-6 h-6" />
             <h2 className="font-serif text-lg font-bold">Audition Metadata</h2>
           </div>
+          <div className="p-5 bg-white/5 rounded-2xl border border-white/10">
+            <h4 className="text-[10px] font-bold uppercase tracking-widest text-indigo-400 mb-3">Client Birth Details</h4>
+            <div className="space-y-2.5 text-xs">
+              <div className="flex justify-between border-b border-white/5 pb-2"><span className="text-white/40">DOB</span><span className="text-white font-medium">{formattedDob}</span></div>
+              <div className="flex justify-between border-b border-white/5 pb-2"><span className="text-white/40">TOB</span><span className="text-white font-medium">{activePersona.tob || '12:00'}</span></div>
+              <div className="flex justify-between"><span className="text-white/40">POB</span><span className="text-white font-medium">{activePersona.pob || 'Mumbai'}</span></div>
+            </div>
+          </div>
           {chartLoading ? <div className="flex-1 flex flex-col items-center justify-center gap-3"><Loader2 className="w-8 h-8 animate-spin text-indigo-400" /><p className="text-[10px] uppercase font-bold tracking-widest text-indigo-400">Mapping Stars...</p></div> : chart ? (
             <div className="space-y-4 animate-in fade-in slide-in-from-left-4">
               <div className="p-5 bg-white/5 rounded-2xl border border-white/10">
                 <h4 className="text-[10px] font-bold uppercase tracking-widest text-indigo-400 mb-4">Cosmic Profile</h4>
                 <div className="space-y-3 font-serif text-xs">
                    <div className="flex justify-between border-b border-white/5 pb-2"><span className="text-white/40">Ascendant</span><span className="text-white">{chart.ascendant || 'Lagna'}</span></div>
-                   <div className="flex justify-between border-b border-white/5 pb-2"><span className="text-white/40">Moon Sign</span><span className="text-white">{chart.moon}</span></div>
+                   <div className="flex justify-between border-b border-white/5 pb-2"><span className="text-white/40">Sun Sign</span><span className="text-white">{chart.sun || '—'}</span></div>
+                   <div className="flex justify-between border-b border-white/5 pb-2"><span className="text-white/40">Moon Sign</span><span className="text-white">{chart.moon || '—'}</span></div>
+                   <div className="flex justify-between"><span className="text-white/40">Mahadasha</span><span className="text-white">{chart.mahadasha || '—'}</span></div>
                 </div>
               </div>
             </div>
-          ) : <div className="flex-1 flex items-center justify-center p-8 text-center text-sm italic text-white/20">Client data will manifest here upon session start.</div>}
+          ) : <div className="flex-1 flex items-center justify-center p-8 text-center text-sm italic text-white/20">Chart alignment will manifest here upon session start.</div>}
         </aside>
 
-        <main className="flex-1 flex flex-col bg-white">
-          <header className="h-20 bg-white border-b border-slate-100 flex items-center justify-between px-8">
+        <main className="flex-1 flex flex-col bg-white min-h-0">
+          <header className="h-20 bg-white border-b border-slate-100 flex items-center justify-between px-4 md:px-8 shrink-0">
             <div className="flex items-center gap-4">
-              <div className="w-12 h-12 rounded-2xl bg-indigo-600 flex items-center justify-center text-white font-bold text-xl shadow-lg ring-4 ring-indigo-50">{test.config.personas[personaIndex].name?.[0] || 'C'}</div>
+              <div className="w-12 h-12 rounded-2xl bg-indigo-600 flex items-center justify-center text-white font-bold text-xl shadow-lg ring-4 ring-indigo-50">{activePersona.name?.[0] || 'C'}</div>
               <div>
-                <h3 className="text-lg font-bold text-slate-900">{test.config.personas[personaIndex].name || 'Client'}</h3>
+                <h3 className="text-lg font-bold text-slate-900">{activePersona.name || 'Client'}</h3>
                 <p className="text-[10px] uppercase font-bold tracking-widest text-indigo-500">Stage {personaIndex + 1} of {test.config.personas.length}</p>
               </div>
             </div>
             <div className="flex items-center gap-4">
                <div className="flex items-center gap-2 text-slate-900 font-bold"><Clock className="w-5 h-5 text-indigo-500" />{Math.floor(timeLeft / 60)}:{(timeLeft % 60).toString().padStart(2, '0')}</div>
-               {sessionActive && <Button variant="outline" className="border-red-200 text-red-500 hover:bg-red-50" onClick={handleEndSession}>END SESSION</Button>}
+               {sessionActive && <Button variant="outline" className="border-red-200 text-red-500 hover:bg-red-50" onClick={handleEndSession} disabled={finishingTest}>{finishingTest ? 'FINISHING...' : 'END SESSION'}</Button>}
             </div>
           </header>
+
+          {(mockError || aiGreetingError) && (
+            <div className="mx-4 md:mx-8 mt-4 p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between gap-3 text-rose-700 text-sm shrink-0">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{mockError || aiGreetingError}</span>
+              </div>
+              {!sessionActive && (
+                <Button variant="outline" size="sm" onClick={startSession} disabled={chartLoading} className="border-rose-200 text-rose-700 hover:bg-rose-100 shrink-0">
+                  Retry
+                </Button>
+              )}
+            </div>
+          )}
 
           <div className="flex-1 flex flex-col min-h-0">
              {!sessionActive && !messages.length ? (
@@ -702,14 +814,16 @@ export default function TestInterface({ user }: { user: any }) {
                    <div className="w-20 h-20 bg-indigo-50 rounded-full flex items-center justify-center mx-auto text-indigo-600"><Stars className="w-10 h-10" /></div>
                    <div className="space-y-2">
                      <h2 className="text-3xl font-bold text-slate-900 font-serif">A Soul Seeks Guidance</h2>
-                     <p className="text-slate-500">Consultation #{personaIndex + 1}. The AI Proctor is monitoring your resonance, accuracy, and ethics.</p>
+                     <p className="text-slate-500">Consultation #{personaIndex + 1}. The AI Proctor is observing your empathy, communication, and ethics (behavioral review only).</p>
                    </div>
-                   <Button className="w-full h-14 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-xl shadow-indigo-100" onClick={startSession}>Initialize Session</Button>
+                   <Button className="w-full h-14 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-xl shadow-indigo-100 disabled:opacity-60" onClick={startSession} disabled={chartLoading}>
+                     {chartLoading ? 'Preparing Session...' : 'Initialize Session'}
+                   </Button>
                  </div>
                </div>
              ) : (
                <>
-                 <div ref={scrollRef} className="flex-1 overflow-y-auto px-8 py-10 space-y-6">
+                 <div ref={scrollRef} className="flex-1 overflow-y-auto px-4 md:px-8 py-6 md:py-10 space-y-6">
                     {messages.map((m, i) => (
                       <div key={i} className={cn("flex max-w-[80%]", m.role === 'astrologer' ? "ml-auto flex-row-reverse" : "mr-auto")}>
                         <div className={cn("p-5 rounded-2xl text-sm leading-relaxed", m.role === 'astrologer' ? "bg-indigo-600 text-white rounded-tr-none shadow-lg shadow-indigo-100" : "bg-slate-100 text-slate-800 rounded-tl-none")}>{m.message}</div>
@@ -717,7 +831,7 @@ export default function TestInterface({ user }: { user: any }) {
                     ))}
                     {isTyping && <div className="flex mr-auto"><div className="bg-slate-100 p-4 rounded-xl rounded-tl-none animate-pulse"><Loader2 className="w-4 h-4 animate-spin text-slate-400" /></div></div>}
                  </div>
-                 <div className="p-8 border-t border-slate-100 bg-slate-50/30">
+                 <div className="p-4 md:p-8 border-t border-slate-100 bg-slate-50/30 shrink-0">
                     <div className="bg-white border border-slate-200 p-2 flex gap-2 rounded-2xl shadow-sm focus-within:ring-2 ring-indigo-100 transition-all">
                        <Input placeholder="Respond to the client..." className="flex-1 border-none bg-transparent shadow-none focus-visible:ring-0 text-slate-900 h-14" value={input} onChange={e => setInput(e.target.value)} onKeyDown={e => e.key === 'Enter' && handleSend()} disabled={isTyping || !sessionActive} />
                        <Button className="h-14 w-14 bg-indigo-600 text-white rounded-xl shadow-lg shadow-indigo-100" onClick={handleSend} disabled={isTyping || !sessionActive || !input.trim()}><Send className="w-6 h-6" /></Button>

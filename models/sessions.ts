@@ -28,7 +28,7 @@ const MockSessionSchema = new mongoose.Schema({
     methodAccuracy: Number
   },
   redFlags: [{
-    type: String,
+    type: { type: String },
     severity: { type: String, enum: ['low', 'medium', 'critical'] },
     evidence: String
   }],

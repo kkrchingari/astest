@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Routes, Route, Link, useLocation } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import { 
@@ -10,7 +10,8 @@ import {
   LogOut,
   Menu,
   X,
-  Sparkles
+  Sparkles,
+  ShieldCheck
 } from 'lucide-react';
 import Rankings from './Rankings';
 import CandidatesList from './CandidatesList';
@@ -20,7 +21,7 @@ import McqManagement from './McqManagement';
 import SettingsPage from './Settings';
 import ManageAdmins from './ManageAdmins';
 import { cn } from '@/lib/utils';
-import { ShieldCheck } from 'lucide-react';
+import api from '@/src/lib/api';
 
 interface DashboardLayoutProps {
   user: any;
@@ -29,7 +30,20 @@ interface DashboardLayoutProps {
 
 export default function DashboardLayout({ user, onLogout }: DashboardLayoutProps) {
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [stats, setStats] = useState<{ totalCandidates: number; activeTests: number; completedCandidates: number } | null>(null);
   const location = useLocation();
+
+  useEffect(() => {
+    const fetchStats = async () => {
+      try {
+        const { data } = await api.get('/admin/stats');
+        setStats(data);
+      } catch (err) {
+        console.error(err);
+      }
+    };
+    fetchStats();
+  }, [location.pathname]);
 
   const navItems = [
     { name: 'Candidates', path: '/dashboard', icon: Users, permission: 'candidates' },
@@ -79,26 +93,30 @@ export default function DashboardLayout({ user, onLogout }: DashboardLayoutProps
           )}
         </div>
 
-        <nav className="flex-1 px-4 py-4 space-y-4">
-          {filteredNavItems.map((item) => (
-            <Link
-              key={item.path}
-              to={item.path}
-              className={cn(
-                "flex items-center gap-4 px-2 py-1 rounded-md transition-all group relative",
-                location.pathname === item.path 
-                  ? "text-white" 
-                  : "text-white/80 hover:text-white"
-              )}
-            >
-              {isSidebarOpen && <span className="text-xl font-bold uppercase tracking-wider">{item.name}</span>}
-              {!isSidebarOpen && (
-                <div className="absolute left-full ml-4 px-2 py-1 bg-white text-[#9f7aea] text-xs font-bold uppercase tracking-widest rounded opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity whitespace-nowrap z-50 shadow-md">
-                  {item.name}
-                </div>
-              )}
-            </Link>
-          ))}
+        <nav className="flex-1 px-4 py-4 space-y-2">
+          {filteredNavItems.map((item) => {
+            const Icon = item.icon;
+            return (
+              <Link
+                key={item.path}
+                to={item.path}
+                className={cn(
+                  "flex items-center gap-3 px-3 py-2.5 rounded-xl transition-all group relative",
+                  location.pathname === item.path 
+                    ? "bg-white/20 text-white shadow-sm" 
+                    : "text-white/80 hover:bg-white/10 hover:text-white"
+                )}
+              >
+                <Icon className="w-5 h-5 shrink-0" />
+                {isSidebarOpen && <span className="text-sm font-bold uppercase tracking-wider truncate">{item.name}</span>}
+                {!isSidebarOpen && (
+                  <div className="absolute left-full ml-4 px-2 py-1 bg-white text-[#9f7aea] text-xs font-bold uppercase tracking-widest rounded opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity whitespace-nowrap z-50 shadow-md">
+                    {item.name}
+                  </div>
+                )}
+              </Link>
+            );
+          })}
         </nav>
 
         <div className="mt-auto border-t border-white/5 p-4 space-y-4">
@@ -147,15 +165,15 @@ export default function DashboardLayout({ user, onLogout }: DashboardLayoutProps
           </div>
           
           <div className="flex items-center gap-6">
-            <div className="flex items-center gap-2">
-              <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              <span className="text-[9px] font-bold uppercase tracking-widest text-astro-navy/60">System Synced</span>
+            <div className="text-right hidden sm:block">
+              <p className="text-[10px] font-bold text-astro-navy/60 uppercase tracking-widest leading-none">Active Tests</p>
+              <p className="text-[14px] font-serif font-black text-astro-navy leading-none mt-1">{stats ? stats.activeTests : '—'}</p>
             </div>
-            <div className="h-8 w-[1px] bg-astro-gold/20" />
+            <div className="h-8 w-[1px] bg-astro-gold/20 hidden sm:block" />
             <div className="flex items-center gap-3">
               <div className="text-right hidden sm:block">
-                <p className="text-[10px] font-bold text-astro-navy uppercase tracking-widest leading-none">Global Active</p>
-                <p className="text-[14px] font-serif font-black text-astro-gold leading-none mt-1">14 CANDIDATES</p>
+                <p className="text-[10px] font-bold text-astro-navy uppercase tracking-widest leading-none">Total Candidates</p>
+                <p className="text-[14px] font-serif font-black text-astro-gold leading-none mt-1">{stats ? `${stats.totalCandidates} CANDIDATES` : '—'}</p>
               </div>
             </div>
           </div>
