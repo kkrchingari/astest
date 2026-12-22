@@ -67,7 +67,7 @@ export default function App() {
           user && user.role === 'candidate' ? <TestInterface user={user} /> : <Navigate to="/login" />
         } />
 
-        <Route path="/test-complete" element={<TestComplete />} />
+        <Route path="/test-complete" element={<TestComplete onLogout={handleLogout} />} />
 
         <Route path="/result" element={
           user && user.role === 'candidate' ? <ResultPage user={user} onLogout={handleLogout} /> : <Navigate to="/login" />

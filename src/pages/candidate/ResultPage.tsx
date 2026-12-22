@@ -55,7 +55,7 @@ export default function ResultPage({ user, onLogout }: { user: any, onLogout: ()
              </div>
              <h3 className="text-2xl font-serif text-astro-navy font-bold italic">Results Pending</h3>
              <p className="text-astro-navy/60 font-serif italic">Your performance is being weighed by the High Council. We will notify you once the alignment is complete.</p>
-             <Button onClick={() => window.location.href = '/'} className="w-full bg-astro-navy text-astro-gold">Return to Home</Button>
+             <Button onClick={onLogout} className="w-full bg-astro-navy text-astro-gold">Log Out</Button>
           </Card>
        </div>
      );
