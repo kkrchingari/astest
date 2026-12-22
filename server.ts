@@ -26,6 +26,24 @@ const randomDobInRange = (): Date => {
   return new Date(start + Math.floor(Math.random() * (end - start)));
 };
 
+// Split a question total across difficulties so the counts always add up to the total
+const splitByDifficulty = (total: number, mix: any): Record<string, number> => {
+  const weights = ['easy', 'medium', 'hard'].map((d) => ({ d, w: Math.max(0, Number(mix?.[d]) || 0) }));
+  const sum = weights.reduce((a, x) => a + x.w, 0);
+  if (sum === 0) return { easy: 0, medium: 0, hard: 0 };
+  const parts = weights.map(({ d, w }) => {
+    const exact = (total * w) / sum;
+    return { d, n: Math.floor(exact), rest: exact - Math.floor(exact) };
+  });
+  let left = total - parts.reduce((a, p) => a + p.n, 0);
+  for (const p of [...parts].sort((a, b) => b.rest - a.rest)) {
+    if (left <= 0) break;
+    p.n++;
+    left--;
+  }
+  return Object.fromEntries(parts.map((p) => [p.d, p.n]));
+};
+
 const calcMockAverage = (aiScores: any): number => {
   if (!aiScores || typeof aiScores !== 'object') return 0;
   const keys = ['knowledge', 'communication', 'empathy', 'stability', 'upsellTact', 'methodAccuracy'];
@@ -442,12 +460,11 @@ export async function startServer() {
   app.get('/api/tests', authenticate, requirePermission('create_test'), async (req: Request, res: Response) => {
     try {
       const tests = await Test.find({} as any).sort({ createdAt: -1 });
-      const enrichedTests = await Promise.all(tests.map(async (t: any) => {
-        const candidate = await (Candidate as any).findById(t.candidateId);
-        return {
-          ...t.toObject(),
-          candidateName: candidate?.name || 'Deleted Practitioner'
-        };
+      const candidates = await Candidate.find({ _id: { $in: tests.map((t: any) => t.candidateId) } } as any).select('name').lean();
+      const nameById = new Map((candidates as any[]).map((c) => [String(c._id), c.name]));
+      const enrichedTests = tests.map((t: any) => ({
+        ...t.toObject(),
+        candidateName: nameById.get(String(t.candidateId)) || 'Deleted Practitioner'
       }));
       res.json(enrichedTests);
     } catch (error: any) {
@@ -1043,13 +1060,11 @@ CRITICAL RULES:
       const finalQuestions: any[] = [];
       const seenIds = new Set<string>();
       const difficulties = ['easy', 'medium', 'hard'] as const;
-      const totalRequested = Math.max(1, Number(mcqConfig.count) || 10);
+      const totalRequested = Math.max(1, Math.round(Number(mcqConfig.count) || 10));
+      const countByDifficulty = splitByDifficulty(totalRequested, mcqConfig.difficultyMix);
 
       for (const diff of difficulties) {
-        const percent = Number(mcqConfig.difficultyMix?.[diff]) || 0;
-        if (percent <= 0) continue;
-        
-        const count = Math.round((totalRequested * percent) / 100);
+        const count = countByDifficulty[diff];
         if (count <= 0) continue;
 
         // 1. Get from Bank (supports both underscore and legacy hyphen names)
