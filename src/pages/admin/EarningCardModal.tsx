@@ -37,7 +37,8 @@ export default function EarningCardModal({ isOpen, onClose, candidate, onSuccess
     }
   };
 
-  const card = candidate?.earningCard;
+  // The database returns an empty earningCard object until one is generated
+  const card = candidate?.earningCard?.tier ? candidate.earningCard : null;
 
   return (
     <Dialog open={isOpen} onOpenChange={onClose}>

@@ -361,7 +361,7 @@ export default function CandidateDetailDrawer({ isOpen, onClose, candidateId, on
                  </TabsContent>
 
                 <TabsContent value="earning" className="mt-0 animate-in fade-in slide-in-from-bottom-4">
-                   {candidate.earningCard ? (
+                   {candidate.earningCard?.tier ? (
                       <div className="space-y-6">
                          <div className="p-8 bg-astro-navy text-white rounded-3xl shadow-xl space-y-6">
                             <div className="flex justify-between items-start">

@@ -62,6 +62,8 @@ export default function ResultPage({ user, onLogout }: { user: any, onLogout: ()
   }
 
   const card = candidate.earningCard;
+  const isRejected = candidate.finalTier === 'rejected';
+  const hasOffer = Boolean(candidate.finalTier) && !isRejected;
   const commissionRate = typeof candidate.commissionRate === 'number' ? candidate.commissionRate : 40;
 
   return (
@@ -80,10 +82,10 @@ export default function ResultPage({ user, onLogout }: { user: any, onLogout: ()
        <main className="flex-1 max-w-4xl mx-auto w-full p-8 space-y-12 py-16">
           <div className="text-center space-y-4">
              <div className="inline-flex items-center gap-2 px-4 py-1.5 bg-astro-navy text-astro-gold rounded-full border border-astro-gold/20 text-[10px] font-bold uppercase tracking-widest mb-2 shadow-xl">
-                <Sparkles className="w-3 h-3" /> Certification Complete
+                <Sparkles className="w-3 h-3" /> {hasOffer ? 'Certification Complete' : 'Audition Reviewed'}
              </div>
              <h2 className="text-5xl font-serif text-astro-navy font-bold italic">Namaste, {candidate.name}</h2>
-             <p className="text-astro-gold font-serif italic text-xl">The spirits have spoken. Your path on our platform has been paved.</p>
+             <p className="text-astro-gold font-serif italic text-xl">{hasOffer ? 'The spirits have spoken. Your path on our platform has been paved.' : 'Thank you for completing your audition.'}</p>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-8 items-center pt-8">
@@ -98,7 +100,7 @@ export default function ResultPage({ user, onLogout }: { user: any, onLogout: ()
                    <div className="pt-8 border-t border-white/10 space-y-4">
                       <div className="flex justify-between items-end">
                          <p className="text-white/40 text-xs font-serif italic">Operational Visibility</p>
-                         <Badge className="bg-emerald-500 text-white border-none">{candidate.offerAccepted ? 'LIVE' : 'ACTIVE'}</Badge>
+                         <Badge className="bg-emerald-500 text-white border-none">{!hasOffer ? 'NOT ACTIVE' : candidate.offerAccepted ? 'LIVE' : 'ACTIVE'}</Badge>
                       </div>
                       <div className="flex justify-between items-end">
                          <p className="text-white/40 text-xs font-serif italic">Platform Commission</p>
@@ -114,7 +116,7 @@ export default function ResultPage({ user, onLogout }: { user: any, onLogout: ()
                       <TrendingUp className="w-4 h-4" /> AI Feedback Summary
                    </h4>
                    <p className="text-xl font-serif text-astro-navy italic leading-relaxed">
-                     "{card?.pitch || "Your diagnostic depth and empathetic resonance align perfectly with our senior practitioner standards."}"
+                     "{card?.pitch || (isRejected ? 'You did not meet the qualifying standard in this audition.' : 'Your detailed feedback is being prepared.')}"
                    </p>
                 </div>
 
@@ -124,7 +126,13 @@ export default function ResultPage({ user, onLogout }: { user: any, onLogout: ()
                        {actionError}
                      </p>
                    )}
-                   {candidate.offerAccepted ? (
+                   {!hasOffer ? (
+                     <p className="text-sm text-astro-navy/60">
+                       {isRejected
+                         ? 'There is no offer to accept for this audition.'
+                         : 'Your grade is still being finalised. Your offer will appear here once it is ready.'}
+                     </p>
+                   ) : candidate.offerAccepted ? (
                      <div className="inline-flex items-center gap-3 px-6 h-14 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-2xl font-bold uppercase tracking-widest text-xs">
                        Offer Accepted — Onboarding Confirmed
                      </div>
@@ -137,9 +145,11 @@ export default function ResultPage({ user, onLogout }: { user: any, onLogout: ()
                        {accepting ? 'Confirming...' : 'Accept Offer & Go Live'} <ChevronRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
                      </Button>
                    )}
-                   <p className="text-[10px] text-astro-navy/40 font-bold uppercase tracking-widest ml-1">
-                      Platform terms & conditions apply upon activation.
-                   </p>
+                   {hasOffer && (
+                     <p className="text-[10px] text-astro-navy/40 font-bold uppercase tracking-widest ml-1">
+                        Platform terms & conditions apply upon activation.
+                     </p>
+                   )}
                 </div>
              </div>
           </div>

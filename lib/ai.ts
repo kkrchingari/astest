@@ -91,6 +91,29 @@ function buildGeminiInput(nonSystemMessages: AIMessage[]): string {
   return `${formatted}\n\nRespond naturally as the next CLIENT_PERSONA message only (do not include the prefix).`;
 }
 
+// Gemini usually answers in about 2s but occasionally stalls. If the first request
+// is still waiting after this long, send a second one and use whichever answers first.
+const HEDGE_AFTER_MS = 4000;
+
+export async function withHedge<T>(request: () => Promise<T>, afterMs = HEDGE_AFTER_MS): Promise<T> {
+  const first = request();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const slow = new Promise<'slow'>((resolve) => {
+    timer = setTimeout(() => resolve('slow'), afterMs);
+  });
+  try {
+    const result = await Promise.race([first.then((value) => ({ value })), slow]);
+    if (result !== 'slow') return result.value;
+  } finally {
+    clearTimeout(timer);
+  }
+  try {
+    return await Promise.any([first, request()]);
+  } catch (err: any) {
+    throw err?.errors?.[0] || err;
+  }
+}
+
 const GEMINI_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'];
 
 async function callGemini(messages: AIMessage[], opts: AICallOptions): Promise<string> {
@@ -129,7 +152,7 @@ async function callGemini(messages: AIMessage[], opts: AICallOptions): Promise<s
       }
 
       const interaction = (await Promise.race([
-        ai.interactions.create(request),
+        withHedge(() => ai.interactions.create(request)),
         new Promise((_, reject) =>
           setTimeout(() => reject(new Error(`Gemini (${model}) timed out after 30s`)), 30000)
         ),

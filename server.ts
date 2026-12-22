@@ -52,6 +52,46 @@ const calcMockAverage = (aiScores: any): number => {
   return Number((sum / 6).toFixed(1));
 };
 
+// Latest MCQ and mock scores for each candidate, keyed by candidate id
+const loadLatestScores = async (candidates: any[]): Promise<(candidateId: any) => { mcqScore: number; mockScore: number }> => {
+  // Load tests and scores in three batched queries instead of several per candidate
+  const tests = await Test.find({ candidateId: { $in: candidates.map((c: any) => c._id) } } as any)
+    .select('candidateId')
+    .sort({ createdAt: -1 })
+    .lean();
+  const latestTestByCandidate = new Map<string, any>();
+  for (const t of tests as any[]) {
+    const key = String(t.candidateId);
+    if (!latestTestByCandidate.has(key)) latestTestByCandidate.set(key, t._id);
+  }
+
+  const testIds = [...latestTestByCandidate.values()];
+  const [mcqSessions, mockSessions] = await Promise.all([
+    McqSession.find({ testId: { $in: testIds } } as any).select('testId adjustedScore').sort({ createdAt: -1 }).lean(),
+    MockSession.find({ testId: { $in: testIds } } as any).select('testId aiScores').sort({ createdAt: -1 }).lean(),
+  ]);
+  const latestByTest = (sessions: any[]) => {
+    const map = new Map<string, any>();
+    for (const session of sessions) {
+      const key = String(session.testId);
+      if (!map.has(key)) map.set(key, session);
+    }
+    return map;
+  };
+  const mcqByTest = latestByTest(mcqSessions as any[]);
+  const mockByTest = latestByTest(mockSessions as any[]);
+
+  return (candidateId) => {
+    const testId = String(latestTestByCandidate.get(String(candidateId)) || '');
+    const mcqSession = mcqByTest.get(testId);
+    const mockSession = mockByTest.get(testId);
+    return {
+      mcqScore: typeof mcqSession?.adjustedScore === 'number' ? Number(mcqSession.adjustedScore.toFixed(1)) : 0,
+      mockScore: mockSession?.aiScores ? calcMockAverage(mockSession.aiScores) : 0
+    };
+  };
+};
+
 declare global {
   namespace Express {
     interface Request {
@@ -276,45 +316,12 @@ export async function startServer() {
 
       const candidates = await Candidate.find(filter).sort({ createdAt: -1 });
       
-      // Load tests and scores in three batched queries instead of several per candidate
-      const tests = await Test.find({ candidateId: { $in: candidates.map((c: any) => c._id) } } as any)
-        .select('candidateId')
-        .sort({ createdAt: -1 })
-        .lean();
-      const latestTestByCandidate = new Map<string, any>();
-      for (const t of tests as any[]) {
-        const key = String(t.candidateId);
-        if (!latestTestByCandidate.has(key)) latestTestByCandidate.set(key, t._id);
-      }
-
-      const testIds = [...latestTestByCandidate.values()];
-      const [mcqSessions, mockSessions] = await Promise.all([
-        McqSession.find({ testId: { $in: testIds } } as any).select('testId adjustedScore').sort({ createdAt: -1 }).lean(),
-        MockSession.find({ testId: { $in: testIds } } as any).select('testId aiScores').sort({ createdAt: -1 }).lean(),
-      ]);
-      const latestByTest = (sessions: any[]) => {
-        const map = new Map<string, any>();
-        for (const session of sessions) {
-          const key = String(session.testId);
-          if (!map.has(key)) map.set(key, session);
-        }
-        return map;
-      };
-      const mcqByTest = latestByTest(mcqSessions as any[]);
-      const mockByTest = latestByTest(mockSessions as any[]);
-
-      const enrichedCandidates = candidates.map((c: any) => {
-        const testId = String(latestTestByCandidate.get(String(c._id)) || '');
-        const mcqSession = mcqByTest.get(testId);
-        const mockSession = mockByTest.get(testId);
-
-        return {
-          ...c.toObject(),
-          primarySkill: c.primarySkill || c.skills?.[0] || 'vedic',
-          mcqScore: typeof mcqSession?.adjustedScore === 'number' ? Number(mcqSession.adjustedScore.toFixed(1)) : 0,
-          mockScore: mockSession?.aiScores ? calcMockAverage(mockSession.aiScores) : 0
-        };
-      });
+      const scoresFor = await loadLatestScores(candidates);
+      const enrichedCandidates = candidates.map((c: any) => ({
+        ...c.toObject(),
+        primarySkill: c.primarySkill || c.skills?.[0] || 'vedic',
+        ...scoresFor(c._id)
+      }));
 
       if (statusQuery === 'completed') {
         enrichedCandidates.sort((a: any, b: any) => b.mcqScore - a.mcqScore);
@@ -479,37 +486,48 @@ export async function startServer() {
 
       const candidates = await Candidate.find({} as any);
       
-      const detailedData = await Promise.all(candidates.map(async (c: any) => {
-        const latestTest = await Test.findOne({ candidateId: c._id } as any).sort({ createdAt: -1 });
-        let scores = { mock: 0, mcq: 0 };
-        
-        if (latestTest) {
-          const mcqSession = await McqSession.findOne({ testId: latestTest._id } as any);
-          const mockSession = await MockSession.findOne({ testId: latestTest._id } as any);
-          
-          if (mcqSession) scores.mcq = Math.round(mcqSession.adjustedScore || 0);
-          if (mockSession?.aiScores) {
-            scores.mock = Math.round(Object.values(mockSession.aiScores as Record<string, number>).reduce((a, b) => a + b, 0) / 6);
-          }
-        }
-
+      const scoresFor = await loadLatestScores(candidates);
+      const detailedData = candidates.map((c: any) => {
+        const { mcqScore, mockScore } = scoresFor(c._id);
+        const card = c.earningCard?.tier ? c.earningCard : null;
         return {
           name: c.name,
           skill: c.primarySkill || c.skills?.[0] || 'N/A',
           status: c.status,
-          scores,
-          pay: c.earningCard ? {
-            fixed: c.earningCard.fixedRate,
-            variable: c.earningCard.variableRate,
-            share: c.earningCard.systemShare,
-            tier: c.finalTier || 'Senior'
-          } : 'Not set'
+          mcq: mcqScore,
+          mock: mockScore,
+          tier: c.finalTier || 'not graded',
+          ratePerMin: card?.suggestedRatePerMin ?? null,
+          projectedMonthlyMid: card?.projectedMonthlyEarnings?.mid ?? null
         };
-      }));
+      });
+
+      // Counted here because language models miscount long lists
+      const countBy = (key: 'status' | 'skill' | 'tier') =>
+        detailedData.reduce((acc: Record<string, number>, d) => {
+          acc[d[key]] = (acc[d[key]] || 0) + 1;
+          return acc;
+        }, {});
+      const finished = detailedData.filter((d) => d.status === 'completed' || d.status === 'published');
+      const average = (values: number[]) =>
+        values.length ? Number((values.reduce((sum, v) => sum + v, 0) / values.length).toFixed(1)) : 0;
+      const totals = {
+        candidates: detailedData.length,
+        completedOrPublished: finished.length,
+        byStatus: countBy('status'),
+        bySkill: countBy('skill'),
+        byTier: countBy('tier'),
+        averageMcqOfFinished: average(finished.map((d) => d.mcq)),
+        // MCQ-only candidates have no mock score, so leave them out of the mock average
+        averageMockOfThoseWithMock: average(finished.map((d) => d.mock).filter((v) => v > 0))
+      };
 
       const statsContext = `You are the Lead Data Analyst for Astrolive.
-Below is the current REAL-TIME dataset of practitioners in the vetting pipeline:
-${JSON.stringify(detailedData, null, 2)}
+EXACT TOTALS, already counted from the database. Always use these for counts and averages, and never count the rows yourself:
+${JSON.stringify(totals)}
+
+Below is the current REAL-TIME dataset of practitioners in the vetting pipeline (rates in INR, null means no earning card yet):
+${JSON.stringify(detailedData)}
 
 Your Goal: Provide concise, high-impact strategic insights.
 1. Answer specific questions about performance (scores), pay/monetization, or skills.
@@ -1303,6 +1321,12 @@ CRITICAL RULES:
     try {
       const user = await (User as any).findById(req.user.id);
       if (!user || !user.candidateId) return res.status(404).json({ error: 'Not a candidate' });
+
+      const current = await (Candidate as any).findById(user.candidateId);
+      if (!current) return res.status(404).json({ error: 'Candidate not found' });
+      if (current.status !== 'published' || !current.finalTier || current.finalTier === 'rejected') {
+        return res.status(403).json({ error: 'There is no offer available to accept.' });
+      }
 
       const candidate = await (Candidate as any).findByIdAndUpdate(
         user.candidateId,

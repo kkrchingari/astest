@@ -214,7 +214,7 @@ export default function CandidatesList() {
                   <TableCell className="py-5 px-6">
                     <div className="inline-flex items-center px-3 py-1 border border-astro-gold/30 rounded-full bg-astro-cream/50">
                        <span className="font-serif text-xs font-bold italic text-astro-navy">
-                         {c.status === 'completed' || c.status === 'published' ? (c.finalTier || 'Senior') : 'PENDING'}
+                         {c.status === 'completed' || c.status === 'published' ? (c.finalTier || 'Not graded') : 'PENDING'}
                        </span>
                     </div>
                   </TableCell>
